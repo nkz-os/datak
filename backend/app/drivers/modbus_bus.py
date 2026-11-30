@@ -127,10 +127,9 @@ def literal_address(host: str) -> str | None:
             base, pct, zone = text.partition("%")
             if pct and not zone:
                 return None
-            ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.IPv6Address(base)
-            if ip.ipv4_mapped is not None:
-                ip = ip.ipv4_mapped
-            return str(ip)
+            v6 = ipaddress.IPv6Address(base)
+            mapped = v6.ipv4_mapped
+            return str(mapped if mapped is not None else v6)
         return str(ipaddress.IPv4Address(socket.inet_aton(text)))
     except (OSError, ValueError):
         return None
