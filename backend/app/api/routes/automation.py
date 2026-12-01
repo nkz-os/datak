@@ -1,10 +1,11 @@
 import uuid
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy import select
 
-from app.api.deps import CurrentUser, DbSession
+from app.api.deps import CurrentUser, DbSession, OperatorUser
+from app.core.rule_expression import RuleExpressionError, validate
 from app.drivers.modbus_bus import row_refuses_writes
 from app.models.sensor import Sensor
 from app.services.automation import AutomationRule, automation_engine
@@ -19,6 +20,17 @@ class RuleCreate(BaseModel):
     target_value: float
     target_formula: str | None = None
     cooldown_s: int = 5
+
+    @field_validator("condition", "target_formula")
+    @classmethod
+    def _rule_language(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        try:
+            validate(value)
+        except RuleExpressionError as e:
+            raise ValueError(str(e)) from e
+        return value
 
 class RuleResponse(BaseModel):
     id: str
@@ -48,7 +60,7 @@ async def get_rules(_user: CurrentUser) -> list[RuleResponse]:
     ]
 
 @router.post("/rules", response_model=RuleResponse)
-async def create_rule(rule: RuleCreate, _user: CurrentUser, db: DbSession) -> RuleResponse:
+async def create_rule(rule: RuleCreate, _user: OperatorUser, db: DbSession) -> RuleResponse:
     """Create a new automation rule (refused when its target can never be written)."""
     # Two views of the same fact: the stored sensor row (works for inactive
     # sensors) and the running driver (also sees a bus locked by a neighbour).
@@ -86,7 +98,7 @@ async def create_rule(rule: RuleCreate, _user: CurrentUser, db: DbSession) -> Ru
     )
 
 @router.delete("/rules/{rule_id}")
-async def delete_rule(rule_id: str, _user: CurrentUser) -> dict:
+async def delete_rule(rule_id: str, _user: OperatorUser) -> dict:
     """Delete an automation rule."""
     if rule_id in automation_engine._rules:
         del automation_engine._rules[rule_id]
