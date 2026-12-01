@@ -6,6 +6,7 @@ from typing import Any
 
 import structlog
 
+from app.core.rule_expression import evaluate
 from app.db.influx import influx_client
 from app.services.orchestrator import orchestrator
 
@@ -107,28 +108,10 @@ class AutomationEngine:
                 continue
 
             try:
-                # Prepare context
-                # Safe context: Math functions + sensor values
-                # We use app.core.formula logic but slightly different context
-                # evaluate_formula takes 'val', we need strict names.
-                # Let's use RestrictedPython directly or just simple eval with safe types?
-                # Using standard eval with limited locals is risky but this is internal/admin defined.
-                # app.core.formula uses RestrictedPython.
-
-                # Context dict
+                # Sensor values and statistics are the only names; the rule text is parsed
+                # by the rule language, never executed as Python (see app.core.rule_expression).
                 context = {**self._sensor_values, **self._stats_values}
-
-                # Simple boolean evaluation
-                # Note: This regex/parsing might be needed if using app.core.formula helpers
-                # But let's assume valid python syntax for now (e.g. "temp > 50")
-                # Warning: eval is dangerous. Ensure rules come from trusted admin.
-
-                # Implementation using simple eval for MVP with restricted scope
-                # Using empty globals and sensor values as locals
-                allowed_names = {"abs": abs, "max": max, "min": min, "round": round}
-                eval_locals = {**allowed_names, **context}
-
-                is_met = eval(rule.condition, {"__builtins__": {}}, eval_locals)
+                is_met = evaluate(rule.condition, context)
 
                 if is_met:
                     self._log.info("Rule triggered", rule=rule.name, condition=rule.condition)
@@ -137,8 +120,8 @@ class AutomationEngine:
                     value_to_write = rule.target_value
                     if rule.target_formula:
                         try:
-                            # Use same eval context for target formula
-                            value_to_write = float(eval(rule.target_formula, {"__builtins__": {}}, eval_locals))
+                            # Same names as the condition
+                            value_to_write = float(evaluate(rule.target_formula, context))
                         except Exception as e:
                             self._log.error("Target formula error", rule=rule.name, error=str(e))
                             # Fallback or abort? Abort to be safe

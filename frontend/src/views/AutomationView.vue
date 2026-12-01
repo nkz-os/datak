@@ -161,7 +161,7 @@ function insertVariable(varName: string) {
                     
                     <div>
                         <h3 style="font-size: 1rem; margin-bottom: 0.5rem;"><i class="pi pi-sliders-h"></i> Logic & Actions</h3>
-                        <p style="font-size: 0.9rem; color: var(--text-muted);">Define conditions using Python syntax.</p>
+                        <p style="font-size: 0.9rem; color: var(--text-muted);">Conditions use numbers, sensor names, + - * / // %, comparisons, and/or/not and abs, max, min, round.</p>
                         <ul style="list-style: none; padding: 0; display: flex; flex-direction: column; gap: 0.5rem; font-size: 0.9rem;">
                             <li>
                                 <strong>Condition:</strong>
