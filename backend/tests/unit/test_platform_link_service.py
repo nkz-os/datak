@@ -895,6 +895,37 @@ async def test_a_newer_report_replaces_an_older_pending_one(env):
     assert env.link._pending_report is None
 
 
+async def test_a_partial_outage_does_not_send_the_same_rejected_report_twice_in_a_tick(env):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_rejected_doc())]
+    env.world.applied_errors = [PlatformError(None, "unreachable")] * 3
+    with structlog.testing.capture_logs() as logs:
+        await env.link.tick()  # report fails, stays pending
+        before = len(env.world.names("applied"))
+        env.clock.t += timedelta(seconds=30)
+        await env.link.tick()  # pending POST fails again, routing GET works with the same document
+        after = len(env.world.names("applied"))
+    assert before == 1 and after == 2  # one POST in the second tick (the pending one), not two
+    assert len(_warnings(logs, "Routing document rejected")) == 1
+    env.world.applied_errors = []
+    env.clock.t += timedelta(seconds=30)
+    await env.link.tick()  # recovered: delivered once, pending cleared
+    assert len(env.world.names("applied")) == 3 and env.link._pending_report is None
+    env.clock.t += timedelta(seconds=30)
+    await env.link.tick()
+    assert len(env.world.names("applied")) == 3
+
+
+async def test_a_delivered_pending_report_also_stops_the_same_report_in_that_tick(env):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_rejected_doc())]
+    env.world.applied_errors = [PlatformError(None, "unreachable")]
+    await env.link.tick()
+    env.clock.t += timedelta(seconds=30)
+    await env.link.tick()  # the pending report is delivered; the same document is not reported again
+    assert len(env.world.names("applied")) == 2
+
+
 async def test_a_permanently_refused_report_counts_as_reported(env):
     await _pair(env)
     env.world.routing = [_doc_answer(_rejected_doc())]

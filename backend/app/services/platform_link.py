@@ -544,8 +544,13 @@ class PlatformLink:
             if reason == "malformed" and {"problem": STORAGE_FAILED} in details:
                 self._tick_error = STORAGE_FAILED  # a local write failed; the next tick retries
             key = (doc_hash, "rejected", reason, json.dumps(report_details, sort_keys=True))
+            if key == self._pending_key and self._pending_report is not None:
+                return  # this very report is already waiting to be delivered
             if key == self._last_reported:
-                return  # considered again (local conditions may change); nothing new to say
+                # Considered again (local conditions may change); nothing new to say, and
+                # an older pending report is obsolete.
+                self._pending_report = self._pending_key = None
+                return
             self._log.warning("Routing document rejected", reason=reason, version=report["version"])
 
         sent_key = (doc_hash, str(report["result"]), reason, json.dumps(report["details"], sort_keys=True))

@@ -189,6 +189,14 @@ def test_two_entries_with_the_same_key_but_different_statistics_are_malformed():
     assert _problem(doc) == [{"problem": "duplicate_key", "name": "dev-a"}]
 
 
+def test_a_statistics_entrys_own_key_is_not_a_published_key():
+    doc = _routing()
+    first, second = doc["devices"][0]["outputs"]
+    first["key"], first["statistics"] = "h", {"mean": "x"}
+    second["key"], second["statistics"] = "k2", {"mean": "h"}  # "h" is published by this one only
+    assert evaluate_routing(doc, _known(), set()) is None
+
+
 def test_several_statistics_inside_one_entry_pass():
     doc = _routing()
     doc["devices"][0]["outputs"][0]["statistics"] = {"mean": "a", "last": "b", "sum": "c"}
