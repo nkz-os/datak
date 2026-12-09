@@ -39,15 +39,18 @@ class PlatformError(Exception):
 
 def normalise_platform_url(text: str) -> str:
     """Trim, drop a trailing slash, require ``https`` and a host."""
-    value = text.strip().rstrip("/")
+    raw = text.strip()
+    # Raw text: a bare "?" or "#" has an empty query or fragment after parsing.
+    if "?" in raw or "#" in raw:
+        raise ValueError(_URL_ERROR)
+    value = raw.rstrip("/")
     try:
         parts = urlsplit(value)
         host = parts.hostname
+        parts.port  # noqa: B018  (raises ValueError for a bad or out-of-range port)
     except ValueError:
         raise ValueError(_URL_ERROR) from None
     if parts.scheme != "https" or not host or parts.username or parts.password:
-        raise ValueError(_URL_ERROR)
-    if parts.query or parts.fragment:
         raise ValueError(_URL_ERROR)
     return value
 
@@ -76,7 +79,10 @@ class PlatformClient:
         self._base = normalise_platform_url(base_url)
         self._credential = credential
         self._client = httpx.AsyncClient(
+            # The environment must not change which certificates are trusted
+            # or where the credential is sent.
             verify=True,
+            trust_env=False,
             timeout=TIMEOUT_SECONDS,
             follow_redirects=False,
             transport=transport,
@@ -112,8 +118,9 @@ class PlatformClient:
             response = await self._client.request(
                 method, self._url(name), headers=headers, content=content, params=params
             )
-        except httpx.HTTPError:
-            # Dropped on purpose: the original message may carry request detail.
+        except Exception:  # CancelledError is a BaseException and passes through
+            # Any failure while sending or reading, dropped on purpose: the
+            # original message may carry request detail.
             raise PlatformError(None, "unreachable", None) from None
         if not response.is_success:
             body = _json_object(response)

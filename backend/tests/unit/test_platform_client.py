@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -267,8 +268,10 @@ def test_client_verifies_certificates(monkeypatch: pytest.MonkeyPatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(platform_client.httpx, "AsyncClient", spy)
-    PlatformClient(BASE, CREDENTIAL)
+    client = PlatformClient(BASE, CREDENTIAL)
+    asyncio.run(client.aclose())
     assert captured["verify"] is True
+    assert captured["trust_env"] is False
     assert captured["follow_redirects"] is False
     assert captured["timeout"] == 15.0
 
@@ -289,3 +292,38 @@ async def test_client_is_closeable():
     await client.aclose()
     async with make_client(lambda request: httpx.Response(204)):
         pass
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "https://platform.example:abc",
+        "https://platform.example:99999",
+        "https://platform.example?",
+        "https://platform.example#",
+        "https://platform.example/?",
+        "https://platform.example?a=1",
+        "https://user:pw@platform.example",
+    ],
+)
+def test_bad_base_urls_are_refused(bad: str):
+    with pytest.raises(ValueError, match="The platform address must start with https://") as caught:
+        PlatformClient(bad, CREDENTIAL)
+    assert "pw" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [httpx.InvalidURL("bad SECRET url"), RuntimeError("bad SECRET"), httpx.StreamConsumed()],
+)
+async def test_any_send_failure_is_unreachable(exc: Exception):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc
+
+    async with make_client(handler) as client:
+        with pytest.raises(PlatformError) as caught:
+            await client.get_routing(None, None, "d")
+    err = caught.value
+    assert (err.status, err.error, err.reason) == (None, "unreachable", None)
+    assert "SECRET" not in str(err)
+    assert err.__cause__ is None and err.__suppress_context__
