@@ -324,8 +324,9 @@ def test_persist_failure_changes_nothing_in_memory(tmp_path, monkeypatch):
         raise OSError("disk full")
 
     monkeypatch.setattr(engine._store, "save_applied", boom)
-    with pytest.raises(OSError):
-        _consider(engine, _doc())
+    rejection = _consider(engine, _doc())  # a write failure is a rejection, not an exception
+    assert rejection is not None
+    assert (rejection.reason, rejection.details) == ("malformed", [{"problem": "storage_failed"}])
     assert not engine.has_document
 
 

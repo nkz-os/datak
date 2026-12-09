@@ -706,6 +706,150 @@ async def test_platform_unreachable_never_stops_publishing(env):
     assert CREDENTIAL not in json.dumps(logs, default=str)
 
 
+def _rejected_doc() -> dict[str, Any]:
+    doc = _routing_doc(removed=[])
+    doc["devices"] = doc["devices"][:1]  # meter-b is published today and the document omits it
+    return doc
+
+
+def _warnings(logs: list[dict[str, Any]], event: str) -> list[dict[str, Any]]:
+    return [e for e in logs if e["event"] == event]
+
+
+async def test_a_rejected_document_is_reported_and_logged_once_but_considered_every_tick(env):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_rejected_doc())]
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(3):
+            await env.link.tick()
+            env.clock.t += timedelta(seconds=30)
+    assert len(env.world.names("applied")) == 1
+    assert len(_warnings(logs, "Routing document rejected")) == 1
+    assert env.link.status()["routing"]["last_rejection"]["reason"] == "omits_published"
+    # a local change makes it pass: applied and reported
+    env.sensors[1].is_active = False
+    await env.link.tick()
+    reports = env.world.names("applied")
+    assert len(reports) == 2 and reports[1]["result"] == "applied"
+    assert env.link.status()["routing"]["mode"] == "platform" and env.link.status()["routing"]["last_rejection"] is None
+
+
+async def test_a_rejection_that_changes_is_reported_again(env):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_rejected_doc())]
+    await env.link.tick()
+    doc = _rejected_doc()
+    doc["devices"][0]["outputs"] = doc["devices"][0]["outputs"][:1]  # now also omits humidity
+    env.world.routing = [_doc_answer(doc)]
+    env.clock.t += timedelta(seconds=30)
+    await env.link.tick()
+    assert len(env.world.names("applied")) == 2
+
+
+async def test_a_declaration_hash_disagreement_is_visible_and_follows_the_backoff(env):
+    await _pair(env)
+    env.world.put_hash = "f" * 64
+    seen: list[int] = []
+    for offset in (0, 10, 20, 29, 30):
+        env.clock.t = T0 + timedelta(seconds=offset)
+        await env.link.tick()
+        seen.append(len(env.world.names("put")))
+    assert seen == [1, 1, 1, 1, 2]  # not every tick
+    declaration = env.link.status()["declaration"]
+    assert declaration["accepted"] is False and declaration["error"] == "hash_disagreement"
+    env.world.put_hash = None  # the platform agrees again
+    env.clock.t = T0 + timedelta(seconds=100)
+    await env.link.tick()
+    assert env.link.status()["declaration"] == {"hash": _decl_hash(env), "accepted": True, "error": None}
+
+
+async def test_a_changed_declaration_is_sent_on_the_next_tick_despite_the_backoff(env):
+    await _pair(env)
+    env.world.put_errors = [PlatformError(422, "declaration_rejected", "invalid") for _ in range(10)]
+    await env.link.tick()
+    assert len(env.world.names("put")) == 1
+    env.clock.t += timedelta(seconds=5)
+    await env.link.tick()
+    assert len(env.world.names("put")) == 1  # still backing off
+    env.sensors[1].name = "meter-c"  # the person fixed the cause
+    env.world.put_errors = []
+    env.clock.t += timedelta(seconds=5)
+    await env.link.tick()
+    assert len(env.world.names("put")) == 2
+    assert env.link.status()["declaration"]["accepted"] is True
+
+
+async def test_a_pending_report_that_is_refused_forever_never_blocks_routing(env):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    env.world.applied_errors = [PlatformError(None, "unreachable")] + [
+        PlatformError(400, "bad_request") for _ in range(20)
+    ]
+    await env.link.tick()  # applied; the report fails and stays pending
+    assert env.link._pending_report is not None
+    gets = len(env.world.names("get"))
+    for n in range(1, 4):
+        env.clock.t += timedelta(seconds=30)
+        await env.link.tick()
+        assert len(env.world.names("get")) == gets + n  # routing is polled on every tick
+    assert env.link._pending_report is None  # the 4xx dropped it
+    assert len(env.world.names("applied")) == 2  # one retry, then dropped, not repeated
+
+
+async def test_a_failing_pending_report_is_recorded_and_the_tick_goes_on(env):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    env.world.applied_errors = [PlatformError(None, "unreachable"), PlatformError(400, "bad_request")]
+    await env.link.tick()
+    env.clock.t += timedelta(seconds=30)
+    env.world.routing = [{"status": "unchanged"}]
+    await env.link.tick()
+    status = env.link.status()
+    assert status["last_error"] == "bad_request" and status["last_poll_at"] == env.clock.t.isoformat()
+
+
+async def test_a_pending_report_survives_unreachable_and_unauthorized_answers(env):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    env.world.applied_errors = [PlatformError(None, "unreachable"), PlatformError(401, "unauthorized"),
+                                PlatformError(503, "down")]
+    await env.link.tick()
+    for _ in range(3):
+        env.clock.t += timedelta(seconds=30)
+        await env.link.tick()
+        if env.world.applied_errors:
+            assert env.link._pending_report is not None  # still to be delivered
+    assert env.link._pending_report is None  # delivered at last
+
+
+async def test_a_failed_local_write_is_reported_as_rejected_and_retried(env, monkeypatch):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    real = LinkStore.save_applied
+
+    def broken(self: LinkStore, applied: Any) -> None:
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(LinkStore, "save_applied", broken)
+    await env.link.tick()
+    [report] = env.world.names("applied")
+    assert report["result"] == "rejected" and report["reason"] == "malformed"
+    assert report["details"] == [{"problem": "storage_failed"}]
+    status = env.link.status()
+    assert status["last_error"] == "storage_failed" and status["routing"]["mode"] == "gateway_yaml"
+    assert status["routing"]["last_rejection"]["details"] == [{"problem": "storage_failed"}]
+    engine = pr.get_engine()
+    assert engine is not None and not engine.has_document and env.store.load_applied() is None
+    env.clock.t += timedelta(seconds=30)
+    await env.link.tick()  # still failing: reported once, state still visible
+    assert len(env.world.names("applied")) == 1 and env.link.status()["last_error"] == "storage_failed"
+    monkeypatch.setattr(LinkStore, "save_applied", real)
+    env.clock.t += timedelta(seconds=30)
+    await env.link.tick()  # retried and applied
+    assert [r["result"] for r in env.world.names("applied")] == ["rejected", "applied"]
+    assert env.link.status()["last_error"] is None and env.link.status()["routing"]["mode"] == "platform"
+
+
 async def test_a_slow_tick_ends_at_its_deadline_and_releases_the_lock(env, monkeypatch):
     await _pair(env)
     monkeypatch.setattr(pl, "TICK_DEADLINE_S", 0.05)

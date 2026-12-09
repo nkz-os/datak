@@ -37,6 +37,7 @@ from app.services.link_store import AppliedRouting, LinkStore
 logger = structlog.get_logger()
 
 ALARM_APPLIED_LOST = "applied_document_lost"
+STORAGE_FAILED = "storage_failed"
 
 
 def legacy_publications(
@@ -169,11 +170,17 @@ class RoutingEngine:
         except ValueError:
             # The stored apikey cannot build a topic: nothing can be applied.
             return Rejection("malformed", [{"problem": "apikey_unusable"}])
-        self._store.save_applied(
-            AppliedRouting(
-                version=doc["version"], hash=doc_hash, document=doc, applied_at=datetime.now(UTC)
+        try:
+            self._store.save_applied(
+                AppliedRouting(
+                    version=doc["version"], hash=doc_hash, document=doc, applied_at=datetime.now(UTC)
+                )
             )
-        )
+        except OSError as exc:
+            # Nothing was swapped in: the previous table keeps publishing and the next
+            # tick tries again.
+            self._log.error("Routing document not stored", error_type=type(exc).__name__)
+            return Rejection("malformed", [{"problem": STORAGE_FAILED}])
         self._table = table  # one assignment
         self.alarm = None
         return None

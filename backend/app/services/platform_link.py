@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.metadata
+import json
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -38,6 +39,7 @@ from app.services.declaration import build_declaration, check_limits
 from app.services.link_store import LinkState, LinkStore, effective_mqtt
 from app.services.platform_client import PlatformClient, PlatformError, normalise_platform_url
 from app.services.platform_routing import (
+    STORAGE_FAILED,
     RoutingEngine,
     get_engine,
     legacy_publications,
@@ -79,6 +81,11 @@ def _short(value: object) -> str:
     return value[:64] if isinstance(value, str) else "unexpected_response"
 
 
+def _is_permanent(exc: PlatformError) -> bool:
+    """A 4xx answer other than 401: sending the same report again cannot succeed."""
+    return exc.status is not None and 400 <= exc.status < 500 and exc.status != 401
+
+
 class PlatformLink:
     def __init__(self) -> None:
         self._log = logger.bind(component="platform_link")
@@ -103,6 +110,9 @@ class PlatformLink:
         self._last_error: str | None = None
         self._last_rejection: dict[str, Any] | None = None
         self._pending_report: dict[str, Any] | None = None
+        # (hash, result, reason, details) of the last report handed to the platform.
+        self._last_reported: tuple[str, str, str | None, str] | None = None
+        self._tick_error: str | None = None  # a degraded state that did not end the tick
         self._alarm: str | None = None
         self._sensors_view: list[dict[str, Any]] = []
 
@@ -278,6 +288,8 @@ class PlatformLink:
         self._last_error = None
         self._last_rejection = None
         self._pending_report = None
+        self._last_reported = None
+        self._tick_error = None
         self._last_poll_at = None
         self._sensors_view = []
         self._alarm = None
@@ -359,14 +371,18 @@ class PlatformLink:
             return
         declaration_hash = canonical_hash(declaration)
         if declaration_hash != self._declaration_hash:
+            # A changed declaration is sent on the next tick, not after the old one's backoff.
             self._declaration_hash = declaration_hash
             self._declaration_error = None
+            self._backoff_index = 0
+            self._next_put_at = 0.0
         known = {
             s["sensorUid"]: {o["outputUid"] for o in s["outputs"]} for s in declaration["sensors"]
         }
         legacy, unmatched = legacy_publications(settings, sensors, install_id)
         self._sensors_view = self._summarise(sensors, legacy)
 
+        self._tick_error = None
         client = self.client_factory(link.platform_url, link.credential)
         try:
             try:
@@ -379,8 +395,14 @@ class PlatformLink:
         finally:
             await client.aclose()
 
-        self._last_error = None
+        self._last_error = self._tick_error
         self._last_poll_at = self.now()
+
+    def _schedule_declaration_retry(self) -> int:
+        delay = DECLARATION_BACKOFF_S[min(self._backoff_index, len(DECLARATION_BACKOFF_S) - 1)]
+        self._backoff_index += 1
+        self._next_put_at = self.now().timestamp() + delay
+        return delay
 
     async def _exchange(
         self,
@@ -404,24 +426,38 @@ class PlatformLink:
                 if exc.error != "declaration_rejected":
                     raise
                 self._declaration_error = _short(exc.reason or exc.error)
-                delay = DECLARATION_BACKOFF_S[min(self._backoff_index, len(DECLARATION_BACKOFF_S) - 1)]
-                self._backoff_index += 1
-                self._next_put_at = self.now().timestamp() + delay
+                delay = self._schedule_declaration_retry()
                 self._log.warning(
                     "Declaration rejected", reason=repr(exc.reason), retry_in_s=delay
                 )
             else:
                 if returned != declaration_hash:
-                    self._log.warning("Platform hashed the declaration differently")
-                self._accepted_hash = declaration_hash
-                self._declaration_error = None
-                self._backoff_index = 0
-                self._next_put_at = 0.0
+                    # Not accepted: shown on the card and sent again on the normal schedule.
+                    self._accepted_hash = None
+                    self._declaration_error = "hash_disagreement"
+                    delay = self._schedule_declaration_retry()
+                    self._log.warning("Platform hashed the declaration differently", retry_in_s=delay)
+                else:
+                    self._accepted_hash = declaration_hash
+                    self._declaration_error = None
+                    self._backoff_index = 0
+                    self._next_put_at = 0.0
 
-        # a report that failed last time goes first
+        # A report that failed last time goes first, but never blocks the routing poll.
         if self._pending_report is not None:
-            await client.post_applied(self._pending_report)
-            self._pending_report = None
+            try:
+                await client.post_applied(self._pending_report)
+            except PlatformError as exc:
+                permanent = _is_permanent(exc)
+                if permanent:
+                    self._pending_report = None
+                self._tick_error = _short(exc.error)
+                self._log.warning(
+                    "Pending applied report not delivered",
+                    status=exc.status, error=repr(exc.error), dropped=permanent,
+                )
+            else:
+                self._pending_report = None
 
         # (3) routing
         answer = await client.get_routing(self._applied_version, self._applied_hash, declaration_hash)
@@ -494,12 +530,21 @@ class PlatformLink:
             ] + (unmatched if first else [])
             self._last_rejection = {"reason": reason, "details": status_details}
             report.update({"result": "rejected", "reason": reason, "details": report_details})
+            if reason == "malformed" and {"problem": STORAGE_FAILED} in details:
+                self._tick_error = STORAGE_FAILED  # a local write failed; the next tick retries
+            key = (doc_hash, "rejected", reason, json.dumps(report_details, sort_keys=True))
+            if key == self._last_reported:
+                return  # considered again (local conditions may change); nothing new to say
             self._log.warning("Routing document rejected", reason=reason, version=report["version"])
 
+        self._last_reported = (
+            doc_hash, report["result"], reason, json.dumps(report["details"], sort_keys=True)
+        )
         try:
             await client.post_applied(report)
-        except PlatformError:
-            self._pending_report = report  # retried on the next tick
+        except PlatformError as exc:
+            if not _is_permanent(exc):
+                self._pending_report = report  # retried on the next tick
             raise
 
     # -- views -----------------------------------------------------------------
