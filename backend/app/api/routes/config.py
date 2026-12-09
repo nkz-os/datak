@@ -187,6 +187,9 @@ async def export_configuration(
 
 # Identifiers are never taken from a document.
 _IDENTIFIER_KEYS = ("sensor_uid", "value_output_uid")
+# Never applied to an existing sensor. Assigning a list of dicts to "registers" used to
+# empty the sensor's registers before failing, which would drop their identifiers.
+_IMPORT_SKIPPED_KEYS = ("name", "registers", *_IDENTIFIER_KEYS)
 
 
 @router.post("/import")
@@ -226,7 +229,7 @@ async def import_configuration(
             if existing:
                 # Update existing sensor
                 for key, value in sensor_data.items():
-                    if key not in ("name", *_IDENTIFIER_KEYS) and hasattr(existing, key):
+                    if key not in _IMPORT_SKIPPED_KEYS and hasattr(existing, key):
                         setattr(existing, key, value)
                 existing.updated_at = datetime.utcnow()
                 updated += 1
