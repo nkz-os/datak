@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref, computed } from 'vue'
-import { useSensorStore, type Sensor, type Register } from '../stores/sensors'
+import { useSensorStore, type Sensor, type Register, type PlatformLinkStatus } from '../stores/sensors'
 import { api } from '../api' // Kept for other potential uses
 import FormulaEditor from '../components/FormulaEditor.vue'
 
@@ -104,8 +104,31 @@ const connectionFields = {
   ],
 }
 
+// Which sensors are published to the platform (read-only; a failed read just hides the lines).
+const publishedBySensorUid = ref<Record<string, string[]>>({})
+
+async function fetchPublished() {
+  try {
+    const response = await api.get<PlatformLinkStatus>('/api/platform-link')
+    const map: Record<string, string[]> = {}
+    for (const s of response.data.sensors ?? []) {
+      if (s.external_ids && s.external_ids.length > 0) map[s.sensor_uid] = s.external_ids
+    }
+    publishedBySensorUid.value = map
+  } catch {
+    publishedBySensorUid.value = {}
+  }
+}
+
+function publishedAs(sensor: Sensor | null): string | null {
+  if (!sensor || !sensor.sensor_uid) return null
+  const ids = publishedBySensorUid.value[sensor.sensor_uid]
+  return ids && ids.length > 0 ? ids.join(', ') : null
+}
+
 onMounted(() => {
   sensorStore.fetchSensors()
+  fetchPublished()
 })
 
 function openAddModal() {
@@ -174,7 +197,11 @@ async function handleSubmit() {
 }
 
 async function handleDelete(sensor: Sensor) {
-  if (confirm(`Delete sensor "${sensor.name}"?`)) {
+  const published = publishedAs(sensor)
+  const warning = published
+    ? `\n\nIt is published to the platform as ${published}. Deleting it changes what reaches the platform.`
+    : ''
+  if (confirm(`Delete sensor "${sensor.name}"?${warning}`)) {
     await sensorStore.deleteSensor(sensor.id)
   }
 }
@@ -335,6 +362,9 @@ onUnmounted(() => {
               </span>
               <span v-if="sensor.description"> • {{ sensor.description }}</span>
             </div>
+            <div v-if="publishedAs(sensor)" class="sensor-protocol">
+              Published to the platform as {{ publishedAs(sensor) }}
+            </div>
           </div>
 
           <!-- Multi-register summary badges OR single formula -->
@@ -489,6 +519,13 @@ onUnmounted(() => {
         </div>
 
         <form @submit.prevent="handleSubmit" class="modal-body">
+          <div v-if="publishedAs(editingSensor)" class="text-muted" style="font-size: 0.8rem; margin-bottom: 0.75rem;">
+            <div>Published to the platform as {{ publishedAs(editingSensor) }}</div>
+            <div style="color: var(--warning);">
+              <i class="pi pi-exclamation-triangle"></i>
+              Renaming or deleting this output changes what reaches the platform.
+            </div>
+          </div>
           <div class="form-row">
             <div class="form-group" style="flex: 2;">
               <label class="form-label">Name *</label>
