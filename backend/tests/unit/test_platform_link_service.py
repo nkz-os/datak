@@ -95,15 +95,21 @@ class FakeSync:
         self.restarts = 0
         self.retries = 0
         self.is_healthy = True
+        self.has_link = False
 
     def set_link(self, link: LinkState | None) -> None:
         self.links.append(link)
+        self.has_link = link is not None
 
     async def stop(self) -> None:
         pass
 
     async def start(self) -> None:
         self.restarts += 1  # a restart is a stop followed by a start
+
+    async def restart(self) -> None:
+        await self.stop()
+        await self.start()
 
     def retry_if_down(self) -> None:
         self.retries += 1
@@ -160,7 +166,10 @@ class FakeClient:
     async def post_applied(self, report: dict[str, Any]) -> None:
         self.w.calls.append(("applied", copy.deepcopy(report)))
         if self.w.applied_errors:
-            raise self.w.applied_errors.pop(0)
+            item = self.w.applied_errors.pop(0)
+            if item is HANG:
+                await asyncio.Event().wait()
+            raise item
 
 
 def _routing_doc(**over: Any) -> dict[str, Any]:
@@ -848,6 +857,135 @@ async def test_a_failed_local_write_is_reported_as_rejected_and_retried(env, mon
     await env.link.tick()  # retried and applied
     assert [r["result"] for r in env.world.names("applied")] == ["rejected", "applied"]
     assert env.link.status()["last_error"] is None and env.link.status()["routing"]["mode"] == "platform"
+
+
+async def test_a_report_cut_by_the_tick_deadline_is_delivered_on_the_next_tick(env, monkeypatch):
+    await _pair(env)
+    monkeypatch.setattr(pl, "TICK_DEADLINE_S", 0.05)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    env.world.applied_errors = [HANG]
+    await env.link.tick()  # the report hangs until the deadline
+    assert env.link._pending_report is not None
+    assert env.link._last_reported is None  # not counted as sent
+    monkeypatch.setattr(pl, "TICK_DEADLINE_S", 5.0)
+    env.clock.t += timedelta(seconds=30)
+    await env.link.tick()
+    reports = env.world.names("applied")
+    assert len(reports) == 2 and reports[0] == reports[1] and reports[1]["result"] == "applied"
+    assert env.link._pending_report is None and env.link._last_reported is not None
+    env.clock.t += timedelta(seconds=30)
+    await env.link.tick()
+    assert len(env.world.names("applied")) == 2
+
+
+async def test_a_newer_report_replaces_an_older_pending_one(env):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_rejected_doc())]
+    env.world.applied_errors = [PlatformError(None, "unreachable"), PlatformError(None, "unreachable")]
+    await env.link.tick()  # rejected report cannot be delivered
+    assert env.link._pending_report["result"] == "rejected"
+    env.sensors[1].is_active = False  # the same document now passes locally
+    env.clock.t += timedelta(seconds=30)
+    await env.link.tick()  # the old one fails again; the newer one is built and replaces it
+    env.clock.t += timedelta(seconds=30)
+    await env.link.tick()
+    results = [r["result"] for r in env.world.names("applied")]
+    assert results[:2] == ["rejected", "rejected"]  # the old one, tried while nothing newer existed
+    assert results[2:] == ["applied"]  # then only the newer one, and nothing older after it
+    assert env.link._pending_report is None
+
+
+async def test_a_permanently_refused_report_counts_as_reported(env):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_rejected_doc())]
+    env.world.applied_errors = [PlatformError(400, "bad_request")]
+    await env.link.tick()
+    assert env.link._pending_report is None and env.link._last_reported is not None
+    env.clock.t += timedelta(seconds=30)
+    await env.link.tick()
+    assert len(env.world.names("applied")) == 1  # not sent again
+
+
+async def test_pairing_that_fails_after_clearing_the_document_raises_the_alarm(env, monkeypatch):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    await env.link.tick()
+
+    def broken(self: LinkStore, state: Any) -> None:
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(LinkStore, "save_link", broken)
+    env.world.pair_reply = _reply(dataloggerId="dev-z")
+    with pytest.raises(PlatformError) as caught:
+        await _pair(env)
+    assert caught.value.error == "storage_failed"
+    status = env.link.status()
+    assert status["datalogger_id"] == "dev-a"
+    assert status["routing"]["alarm"] == pr.ALARM_APPLIED_LOST
+
+
+async def test_a_declaration_that_cannot_be_built_is_not_a_platform_rejection(env, monkeypatch):
+    await _pair(env)
+
+    def boom(*args: Any) -> Any:
+        raise ValueError("a sensor without an identifier")
+
+    monkeypatch.setattr(pl, "build_declaration", boom)
+    await env.link.tick()
+    status = env.link.status()
+    assert status["declaration"]["error"] is None
+    assert status["last_error"] == "declaration_unavailable"
+
+
+class _AcceptingMqtt:
+    published: list = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        pass
+
+    async def __aenter__(self) -> _AcceptingMqtt:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def publish(self, topic: str, payload: str) -> None:
+        _AcceptingMqtt.published.append((topic, payload))
+
+
+async def test_an_untraversable_data_dir_does_not_stop_an_unpaired_boot(env, monkeypatch):
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root can traverse any directory")
+    locked = env.path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        monkeypatch.setattr(env.settings, "data_dir", locked / "data")
+        monkeypatch.setattr(env.settings, "digital_twin_enabled", True)
+        monkeypatch.setattr(env.settings, "digital_twin_host", "broker.example")
+        monkeypatch.setattr(env.settings, "digital_twin_port", 1883)
+        monkeypatch.setattr(cs, "settings", env.settings)
+        _AcceptingMqtt.published = []
+        monkeypatch.setattr(cs.aiomqtt, "Client", _AcceptingMqtt)
+        real = cs.CloudSync()
+        monkeypatch.setattr(pl, "cloud_sync", real)
+        await real.start()  # main.py boot order: publisher first, then the link
+        await env.link.start()  # neither raises
+        await env.link.stop()
+        assert real.is_healthy and real.has_link is False
+        assert await real.send_reading(
+            sensor_id=1, sensor_name="probe-a", value=21.0, timestamp=T0, entity_id="dev-a",
+            attribute="airTemperature", output_uid=TEMP,
+        )
+        await real.flush_closed(T0 + timedelta(minutes=5))  # the yaml window of dev-a is 60 s
+        assert _AcceptingMqtt.published and _AcceptingMqtt.published[0][0] == f"/{APIKEY}/dev-a/attrs"
+        status = env.link.status()
+        assert status["paired"] is False and status["routing"]["alarm"] == pl.ALARM_INSTALL_ID
+        await real.close()
+    finally:
+        locked.chmod(0o700)
 
 
 async def test_a_slow_tick_ends_at_its_deadline_and_releases_the_lock(env, monkeypatch):

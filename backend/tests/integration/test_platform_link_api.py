@@ -60,6 +60,10 @@ def platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
         def retry_if_down(self) -> None:
             pass
 
+        async def restart(self) -> None:
+            calls.append("stop")
+            calls.append("start")
+
         def set_link(self, link: object) -> None:
             calls.append("set_link")
 

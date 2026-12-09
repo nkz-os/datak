@@ -39,6 +39,7 @@ from app.services.declaration import build_declaration, check_limits
 from app.services.link_store import LinkState, LinkStore, effective_mqtt
 from app.services.platform_client import PlatformClient, PlatformError, normalise_platform_url
 from app.services.platform_routing import (
+    ALARM_APPLIED_LOST,
     STORAGE_FAILED,
     RoutingEngine,
     get_engine,
@@ -112,6 +113,8 @@ class PlatformLink:
         self._pending_report: dict[str, Any] | None = None
         # (hash, result, reason, details) of the last report handed to the platform.
         self._last_reported: tuple[str, str, str | None, str] | None = None
+        # The key of the pending report: becomes ``_last_reported`` once it is delivered or refused.
+        self._pending_key: tuple[str, str, str | None, str] | None = None
         self._tick_error: str | None = None  # a degraded state that did not end the tick
         self._alarm: str | None = None
         self._sensors_view: list[dict[str, Any]] = []
@@ -213,6 +216,7 @@ class PlatformLink:
             link = self._link_from_reply(url, reply)  # PlatformError(unexpected_response)
             old = self._link
             store = self._store()
+            cleared = False
             if old is None or old.datalogger_id != link.datalogger_id:
                 # A document belongs to one datalogger: clear it BEFORE the new link exists,
                 # so a failure here keeps the previous link and its document.
@@ -223,10 +227,14 @@ class PlatformLink:
                         "Pairing could not clear the applied routing", error_type=type(exc).__name__
                     )
                     raise PlatformError(None, "storage_failed", None) from None
+                cleared = old is not None
             try:
                 store.save_link(link)
             except OSError as exc:
                 self._log.error("Pairing could not store the link", error_type=type(exc).__name__)
+                if cleared:
+                    # The old link stays but its document is gone: say so on the card.
+                    self._alarm = ALARM_APPLIED_LOST
                 raise PlatformError(None, "storage_failed", None) from None
 
             await self._adopt(store, old, link)
@@ -288,6 +296,7 @@ class PlatformLink:
         self._last_error = None
         self._last_rejection = None
         self._pending_report = None
+        self._pending_key = None
         self._last_reported = None
         self._tick_error = None
         self._last_poll_at = None
@@ -295,8 +304,7 @@ class PlatformLink:
         self._alarm = None
 
     async def _restart_publisher(self) -> None:
-        await cloud_sync.stop()
-        await cloud_sync.start()
+        await cloud_sync.restart()
         cloud_sync.retry_if_down()  # start() swallows a connect failure; this makes it retried
 
     async def unpair(self) -> None:
@@ -365,7 +373,8 @@ class PlatformLink:
             declaration = build_declaration(sensors, install_id, software_version())
         except ValueError as exc:
             # A sensor without a stored identifier; the message names no secret.
-            self._declaration_error = "invalid"
+            # Not a platform rejection: only last_error says it.
+            self._declaration_error = None
             self._last_error = "declaration_unavailable"
             self._log.error("Declaration not built", error=str(exc))
             return
@@ -451,6 +460,7 @@ class PlatformLink:
                 permanent = _is_permanent(exc)
                 if permanent:
                     self._pending_report = None
+                    self._last_reported = self._pending_key
                 self._tick_error = _short(exc.error)
                 self._log.warning(
                     "Pending applied report not delivered",
@@ -458,6 +468,7 @@ class PlatformLink:
                 )
             else:
                 self._pending_report = None
+                self._last_reported = self._pending_key
 
         # (3) routing
         answer = await client.get_routing(self._applied_version, self._applied_hash, declaration_hash)
@@ -537,15 +548,19 @@ class PlatformLink:
                 return  # considered again (local conditions may change); nothing new to say
             self._log.warning("Routing document rejected", reason=reason, version=report["version"])
 
-        self._last_reported = (
-            doc_hash, report["result"], reason, json.dumps(report["details"], sort_keys=True)
-        )
+        sent_key = (doc_hash, str(report["result"]), reason, json.dumps(report["details"], sort_keys=True))
+        # Pending BEFORE the await (a deadline cancels it mid-call) and replacing any older
+        # report, so the platform never gets an older one after a newer one.
+        self._pending_report, self._pending_key = report, sent_key
         try:
             await client.post_applied(report)
         except PlatformError as exc:
-            if not _is_permanent(exc):
-                self._pending_report = report  # retried on the next tick
+            if _is_permanent(exc):
+                self._pending_report = None
+                self._last_reported = sent_key
             raise
+        self._pending_report = None
+        self._last_reported = sent_key
 
     # -- views -----------------------------------------------------------------
 
