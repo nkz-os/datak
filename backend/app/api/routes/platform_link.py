@@ -19,7 +19,8 @@ from app.services.platform_link import InstallIdError, platform_link
 router = APIRouter(prefix="/platform-link", tags=["Platform link"])
 logger = structlog.get_logger()
 
-# Only these three strings ever reach the browser; anything else is "unreachable".
+# Platform-side failures: only these three strings reach the browser as 502; anything else is "unreachable".
+# Local refusals answer 409 (install_id_invalid, storage_failed).
 _PAIR_ERRORS = ("pairing_failed", "mqtt_username_mismatch")
 
 
@@ -54,8 +55,11 @@ async def pair(body: PairRequest, request: Request, db: DbSession, user: AdminUs
             detail="The platform address must start with https://",
         ) from None
     except InstallIdError:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="pairing_failed") from None
+        # A local refusal, not the platform's: 409 with its own fixed detail.
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="install_id_invalid") from None
     except PlatformError as exc:
+        if exc.status is None and exc.error == "storage_failed":
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="storage_failed") from None
         detail = exc.error if exc.error in _PAIR_ERRORS else "unreachable"
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail) from None
     await _audit(db, request, user.id, AuditAction.PLATFORM_PAIR)

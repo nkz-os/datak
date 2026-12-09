@@ -55,6 +55,11 @@ def platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     calls: list[str] = []
 
     class Sync:
+        is_healthy = True
+
+        def retry_if_down(self) -> None:
+            pass
+
         def set_link(self, link: object) -> None:
             calls.append("set_link")
 
@@ -168,10 +173,26 @@ async def test_pair_with_invalid_install_id_is_refused(
 ) -> None:
     (platform.path / "install_id").write_text("junk\n")
     response = await async_client.post("/api/platform-link/pair", json=BODY, headers=admin_token)
-    assert response.status_code == 502 and response.json() == {"detail": "pairing_failed"}
+    assert response.status_code == 409 and response.json() == {"detail": "install_id_invalid"}
     assert (await async_client.get("/api/platform-link", headers=admin_token)).json()["routing"]["alarm"] == (
         "install_id_invalid"
     )
+
+
+async def test_pair_refused_for_a_local_storage_failure_is_409(
+    async_client: AsyncClient, admin_token: dict[str, str], platform: Any
+) -> None:
+    platform.error = PlatformError(None, "storage_failed")
+    response = await async_client.post("/api/platform-link/pair", json=BODY, headers=admin_token)
+    assert response.status_code == 409 and response.json() == {"detail": "storage_failed"}
+
+
+async def test_a_platform_answer_named_storage_failed_stays_a_502(
+    async_client: AsyncClient, admin_token: dict[str, str], platform: Any
+) -> None:
+    platform.error = PlatformError(500, "storage_failed")
+    response = await async_client.post("/api/platform-link/pair", json=BODY, headers=admin_token)
+    assert response.status_code == 502 and response.json() == {"detail": "unreachable"}
 
 
 async def test_pair_call_leaves_no_secret_in_logs_or_audit(

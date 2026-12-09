@@ -113,6 +113,8 @@ class PlatformLink:
         self._load_state()
         self._running = True
         self._task = asyncio.create_task(self._poll_loop())
+        if self._link is not None:
+            cloud_sync.retry_if_down()  # a failed boot connect of the platform broker is retried
         self._log.info("Platform link started", paired=self._link is not None)
 
     async def stop(self) -> None:
@@ -198,6 +200,16 @@ class PlatformLink:
             link = self._link_from_reply(url, reply)  # PlatformError(unexpected_response)
             old = self._link
             store = self._store()
+            if old is None or old.datalogger_id != link.datalogger_id:
+                # A document belongs to one datalogger: clear it BEFORE the new link exists,
+                # so a failure here keeps the previous link and its document.
+                try:
+                    store.clear_applied()
+                except OSError as exc:
+                    self._log.error(
+                        "Pairing could not clear the applied routing", error_type=type(exc).__name__
+                    )
+                    raise PlatformError(None, "storage_failed", None) from None
             try:
                 store.save_link(link)
             except OSError as exc:
@@ -244,10 +256,6 @@ class PlatformLink:
         """The platform accepted and the link is stored: make it live."""
         old_target = effective_mqtt(settings, old)
         new_identity = old is None or old.datalogger_id != link.datalogger_id
-        if new_identity:
-            # A document belongs to one datalogger: a new identity starts without one.
-            with contextlib.suppress(OSError):
-                store.clear_applied()
         engine = get_engine()
         if engine is None or new_identity or old is None or old.apikey != link.apikey:
             engine = RoutingEngine(store, link.apikey)
@@ -274,6 +282,7 @@ class PlatformLink:
     async def _restart_publisher(self) -> None:
         await cloud_sync.stop()
         await cloud_sync.start()
+        cloud_sync.retry_if_down()  # start() swallows a connect failure; this makes it retried
 
     async def unpair(self) -> None:
         """Back to ``gateway.yaml`` and the environment password; the credential is forgotten."""
@@ -555,6 +564,7 @@ class PlatformLink:
             "datalogger_id": link.datalogger_id if link else None,
             "last_poll_at": self._last_poll_at.isoformat() if self._last_poll_at else None,
             "last_error": self._last_error,
+            "mqtt": {"connected": bool(cloud_sync.is_healthy)},
             "declaration": {
                 "hash": self._declaration_hash,
                 "accepted": self._declaration_hash is not None

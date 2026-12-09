@@ -93,6 +93,8 @@ class FakeSync:
     def __init__(self) -> None:
         self.links: list[LinkState | None] = []
         self.restarts = 0
+        self.retries = 0
+        self.is_healthy = True
 
     def set_link(self, link: LinkState | None) -> None:
         self.links.append(link)
@@ -102,6 +104,9 @@ class FakeSync:
 
     async def start(self) -> None:
         self.restarts += 1  # a restart is a stop followed by a start
+
+    def retry_if_down(self) -> None:
+        self.retries += 1
 
 
 class World:
@@ -348,6 +353,130 @@ async def test_repair_as_other_datalogger_starts_without_document(env):
     engine = pr.get_engine()
     assert engine is not None and not engine.has_document
     assert env.store.load_applied() is None and env.link.status()["routing"]["version"] is None
+
+
+async def test_repair_as_other_datalogger_clears_the_document_before_saving_the_link(env, monkeypatch):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    await env.link.tick()
+    order: list[str] = []
+    real_clear, real_save = LinkStore.clear_applied, LinkStore.save_link
+    monkeypatch.setattr(LinkStore, "clear_applied", lambda self: (order.append("clear"), real_clear(self))[1])
+    monkeypatch.setattr(LinkStore, "save_link", lambda self, st: (order.append("save"), real_save(self, st))[1])
+    env.world.pair_reply = _reply(dataloggerId="dev-z")
+    await _pair(env)
+    assert order == ["clear", "save"]
+
+
+async def test_repair_as_other_datalogger_aborts_when_the_document_cannot_be_cleared(env, monkeypatch):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    await env.link.tick()
+    before = env.store.load_link()
+    engine = pr.get_engine()
+
+    def broken(self: LinkStore) -> None:
+        raise PermissionError(1, "denied")
+
+    monkeypatch.setattr(LinkStore, "clear_applied", broken)
+    env.world.pair_reply = _reply(dataloggerId="dev-z")
+    with pytest.raises(PlatformError) as caught:
+        await _pair(env)
+    assert (caught.value.status, caught.value.error) == (None, "storage_failed")
+    assert env.store.load_link() == before  # previous link kept
+    assert env.store.load_applied() is not None and pr.get_engine() is engine
+    assert env.link.status()["datalogger_id"] == "dev-a"
+
+
+async def test_repair_as_the_same_datalogger_does_not_touch_the_document(env, monkeypatch):
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    await env.link.tick()
+    monkeypatch.setattr(LinkStore, "clear_applied", lambda self: pytest.fail("document cleared"))
+    await _pair(env)
+    assert env.store.load_applied() is not None
+
+
+# --- publisher health ---------------------------------------------------------
+
+
+class RefusingMqtt:
+    """Refuses the first connections, then accepts."""
+
+    refusals = 1
+    instances: list[RefusingMqtt] = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        RefusingMqtt.instances.append(self)
+
+    async def __aenter__(self) -> RefusingMqtt:
+        if RefusingMqtt.refusals > 0:
+            RefusingMqtt.refusals -= 1
+            raise OSError("connection refused")
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+@pytest.fixture
+def real_sync(env, monkeypatch):
+    RefusingMqtt.refusals, RefusingMqtt.instances = 1, []
+    monkeypatch.setattr(cs, "settings", env.settings)
+    monkeypatch.setattr(cs, "_BASE_BACKOFF", 0)
+    monkeypatch.setattr(cs.aiomqtt, "Client", RefusingMqtt)
+    sync = cs.CloudSync()
+    monkeypatch.setattr(pl, "cloud_sync", sync)
+    return sync
+
+
+async def test_pairing_with_a_refused_broker_is_retried_and_visible(env, real_sync):
+    await _pair(env)
+    assert env.link.status()["mqtt"] == {"connected": False}
+    assert real_sync._reconnect_task is not None  # the reconnect loop was triggered
+    await asyncio.wait_for(real_sync._reconnect_task, timeout=5)
+    assert env.link.status()["mqtt"] == {"connected": True}
+
+
+async def test_start_when_paired_retries_a_failed_boot_connect(env, real_sync):
+    await _pair(env)
+    await asyncio.wait_for(real_sync._reconnect_task, timeout=5)
+    await real_sync.stop()
+    real_sync._reconnect_task = None
+    RefusingMqtt.refusals = 1
+    await real_sync.start()  # the boot connect of main.py: refused, and not retried by itself
+    assert real_sync._reconnect_task is None
+    restarted = pl.PlatformLink()
+    await restarted.start()
+    await restarted.stop()
+    assert real_sync._reconnect_task is not None
+    await asyncio.wait_for(real_sync._reconnect_task, timeout=5)
+    assert restarted.status()["mqtt"] == {"connected": True}
+
+
+async def test_unpaired_boot_with_a_refused_connection_is_not_retried(env, real_sync, monkeypatch):
+    monkeypatch.setattr(env.settings, "digital_twin_enabled", True)
+    monkeypatch.setattr(env.settings, "digital_twin_host", "broker.example")
+    await real_sync.start()  # refused
+    unpaired = pl.PlatformLink()
+    await unpaired.start()
+    await unpaired.stop()
+    assert real_sync._reconnect_task is None and not real_sync.is_healthy
+    assert unpaired.status()["mqtt"] == {"connected": False}
+
+
+async def test_status_reports_the_publisher_state(env):
+    env.sync.is_healthy = False
+    assert env.link.status()["mqtt"] == {"connected": False}
+    env.sync.is_healthy = True
+    assert env.link.status()["mqtt"] == {"connected": True}
+
+
+async def test_pair_and_unpair_ask_for_a_retry_after_the_restart(env):
+    await _pair(env)
+    assert env.sync.retries == 1
+    await env.link.unpair()
+    assert env.sync.retries == 2
 
 
 # --- poll ------------------------------------------------------------------------

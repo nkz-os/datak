@@ -89,12 +89,10 @@ async def update_system_config(
     from app.db.influx import influx_client
     await influx_client.update_retention_policy(body.influxdb_retention_days)
 
-    # Restart Cloud Sync if needed
-    if body.digital_twin_enabled:
-        await cloud_sync.stop()
-        await cloud_sync.start()
-    else:
-        await cloud_sync.stop()
+    # Restart Cloud Sync; start() decides from the effective target (a paired logger
+    # publishes regardless of the yaml flag, an unpaired one stays stopped when it is off).
+    await cloud_sync.stop()
+    await cloud_sync.start()
 
     return body
 

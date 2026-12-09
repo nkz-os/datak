@@ -347,6 +347,16 @@ class CloudSync:
         self._skip_logged.add(token)
         self._log.warning(event, **ctx)
 
+    def retry_if_down(self) -> None:
+        """Start the reconnect loop when the target is enabled and not connected.
+
+        Used by the platform link after it restarts the publisher; the unpaired boot path
+        never calls it (a failed boot connect is not retried, as before the link).
+        """
+        target = self._target()
+        if target.enabled and target.host and not self.is_healthy:
+            self._trigger_reconnect()
+
     def _trigger_reconnect(self) -> None:
         """Schedule a reconnection attempt if one isn't already running."""
         if not self._reconnecting:
