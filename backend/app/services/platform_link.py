@@ -128,7 +128,7 @@ class PlatformLink:
         store = self._store()
         try:
             get_install_id(settings.data_dir)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             self._alarm = ALARM_INSTALL_ID
             self._log.error("Install id unusable; pairing refused", error=str(exc))
         try:
@@ -174,7 +174,7 @@ class PlatformLink:
         async with self._lock:
             try:
                 install_id = get_install_id(settings.data_dir)
-            except RuntimeError as exc:
+            except (RuntimeError, OSError) as exc:
                 self._alarm = ALARM_INSTALL_ID
                 self._log.error("Pairing refused: install id unusable", error=str(exc))
                 raise InstallIdError from None
@@ -329,7 +329,7 @@ class PlatformLink:
     async def _tick(self, link: LinkState) -> None:
         try:
             install_id = get_install_id(settings.data_dir)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             self._alarm = ALARM_INSTALL_ID
             self._log.error("Platform poll skipped: install id unusable", error=str(exc))
             return

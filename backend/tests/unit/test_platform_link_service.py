@@ -272,6 +272,50 @@ async def test_pair_with_invalid_install_id_is_refused_and_status_shows_alarm(en
     assert (env.path / "install_id").read_text() == "not-a-uuid\n"  # never replaced
 
 
+async def _break_install_id(env, monkeypatch, how: str) -> None:
+    import os
+
+    if how == "uncreatable":
+        (env.path / "install_id").unlink()
+        (env.path.parent / (env.path.name + "-blocker")).write_text("x")
+        broken = env.path.parent / (env.path.name + "-blocker") / "data"
+        monkeypatch.setattr(env.settings, "data_dir", broken)
+    else:
+        (env.path / "install_id").unlink()
+
+        def no_link(*args: object, **kwargs: object) -> None:
+            raise PermissionError(1, "Operation not permitted")
+
+        monkeypatch.setattr(os, "link", no_link)
+
+
+@pytest.mark.parametrize("how", ["uncreatable", "no_hard_links"])
+async def test_start_completes_with_alarm_when_install_id_cannot_be_made(env, monkeypatch, how):
+    await _break_install_id(env, monkeypatch, how)
+    await env.link.start()  # does not raise
+    await env.link.stop()
+    assert env.link.status()["routing"]["alarm"] == pl.ALARM_INSTALL_ID
+
+
+@pytest.mark.parametrize("how", ["uncreatable", "no_hard_links"])
+async def test_pair_and_tick_refuse_when_install_id_cannot_be_made(env, monkeypatch, how):
+    await _break_install_id(env, monkeypatch, how)
+    with pytest.raises(pl.InstallIdError):
+        await _pair(env)
+    assert env.world.clients_built == 0 and env.store.load_link() is None
+    assert env.link.status()["routing"]["alarm"] == pl.ALARM_INSTALL_ID
+
+
+async def test_tick_with_unmakeable_install_id_makes_no_call(env, monkeypatch):
+    await _pair(env)
+    env.world.calls.clear()
+    await _break_install_id(env, monkeypatch, "no_hard_links")
+    await env.link.tick()
+    assert env.world.names("put") == [] and env.world.names("get") == []
+    assert env.link.status()["routing"]["alarm"] == pl.ALARM_INSTALL_ID
+    assert env.link.status()["last_error"] is None  # an alarm, not a crashed tick
+
+
 async def test_tick_with_invalid_install_id_makes_no_call_and_keeps_alarm(env):
     await _pair(env)
     env.world.calls.clear()

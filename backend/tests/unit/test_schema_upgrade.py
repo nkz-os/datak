@@ -420,6 +420,43 @@ async def test_corrupt_install_id_degrades_boot_instead_of_stopping(
         await engine.dispose()
 
 
+@pytest.mark.parametrize("failure", ["uncreatable", "no_hard_links"])
+async def test_unusable_install_id_directory_degrades_boot_instead_of_stopping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: str
+) -> None:
+    import os
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.db import session as session_module
+
+    engine = await _make_old_uid_db(tmp_path / "boot.db")
+    if failure == "uncreatable":
+        (tmp_path / "blocker").write_text("a file, not a directory")
+        data_dir = tmp_path / "blocker" / "data"
+    else:
+        data_dir = tmp_path / "data"
+
+        def no_link(*args: object, **kwargs: object) -> None:
+            raise PermissionError(1, "Operation not permitted")
+
+        monkeypatch.setattr(os, "link", no_link)
+    monkeypatch.setattr(session_module, "engine", engine)
+    monkeypatch.setattr(session_module.settings, "data_dir", data_dir)
+    monkeypatch.setattr(
+        session_module, "async_session_factory",
+        async_sessionmaker(engine, expire_on_commit=False, autoflush=False),
+    )
+    caplog.set_level("INFO")
+    try:
+        await session_module.init_db()  # does not raise
+        assert all(v is None for v in (await _uids(engine)).values())
+        assert "Install id unusable" in caplog.text
+        assert str(data_dir.resolve()) in caplog.text  # the resolved data directory is logged
+    finally:
+        await engine.dispose()
+
+
 def test_driver_config_carries_output_uid() -> None:
     from app.models.sensor import SensorRegister
 

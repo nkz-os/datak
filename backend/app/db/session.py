@@ -46,9 +46,10 @@ async def init_db() -> None:
         # create_all never alters an existing table: add newer columns (expand only).
         await conn.run_sync(add_missing_register_columns)
         await conn.run_sync(add_missing_uid_columns)
+        logger.info("Data directory", data_dir=str(Path(settings.data_dir).resolve()))
         try:
             install_id = get_install_id(settings.data_dir)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             # Safe state: keep reading and storing locally, only the platform link degrades.
             # The file is left untouched; identifiers stay NULL until it is restored.
             logger.error(
