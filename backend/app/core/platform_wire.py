@@ -13,6 +13,7 @@ import json
 import re
 import uuid
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from typing import Any
 
 DECLARATION_SCHEMA = "nkz-datalogger-declaration/1"
@@ -75,6 +76,9 @@ class Publication:
     key: str
     statistics: dict[str, str]
     window_s: int | None
+    # Only set for routes that come from a platform document: log lines name it instead of
+    # the topic (which holds the apikey). Not part of what a route publishes.
+    external_id: str | None = dataclass_field(default=None, compare=False)
 
 
 def _is_int(value: object) -> bool:
@@ -199,6 +203,7 @@ def publications_of(doc: dict[str, Any], apikey: str) -> dict[str, Publication]:
             key=entry["key"],
             statistics=dict(entry.get("statistics", {})),
             window_s=window,
+            external_id=device["externalId"],
         )
     return result
 

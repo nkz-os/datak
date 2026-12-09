@@ -42,6 +42,7 @@ class Route:
     key: str
     statistics: dict[str, str] = field(default_factory=dict)  # empty = legacy single value
     window_s: int | None = None  # per-Device window; None = gateway-wide interval
+    external_id: str | None = None  # set only for routes from a platform document
 
 
 def _iso_utc(ts: datetime) -> str:
@@ -67,6 +68,9 @@ class CloudSync:
         self._reconnect_attempts = 0
         self._reconnect_task: asyncio.Task[None] | None = None
         self._skip_logged: set[tuple[str, ...]] = set()
+        # topic -> externalId, filled only by routes from a platform document, so log lines
+        # never carry such a topic (it embeds the apikey). Empty for an unpaired logger.
+        self._external_by_topic: dict[str, str] = {}
         self._window: WindowAggregator | None = None
         self._flush_task: asyncio.Task[None] | None = None
         # Platform link: read once by start(), or told by set_link() when it changes.
@@ -191,8 +195,11 @@ class CloudSync:
                 )
                 return False
             route: Route | None = Route(
-                publication.topic, publication.key, dict(publication.statistics), publication.window_s
+                publication.topic, publication.key, dict(publication.statistics),
+                publication.window_s, publication.external_id,
             )
+            if route.external_id:
+                self._external_by_topic[route.topic] = route.external_id
         else:
             route = self._resolve_route(sensor_name, entity_id, final_attr)
         if route is None:
@@ -254,15 +261,20 @@ class CloudSync:
                 body["TimeInstant"] = _iso_utc(window.end)
             if await self._publish(window.topic, body):
                 sent += 1
-                self._log.debug("Twin window", topic=window.topic, end=body.get("TimeInstant"),
+                self._log.debug("Twin window", **self._where(window.topic), end=body.get("TimeInstant"),
                                 keys=len(window.values))
             else:
-                self._log.warning("Twin window not sent", topic=window.topic,
+                self._log.warning("Twin window not sent", **self._where(window.topic),
                                   window_end=_iso_utc(window.end), keys=len(window.values))
         if self._window.late_dropped:
             self._log.warning("Late readings dropped", count=self._window.late_dropped)
             self._window.late_dropped = 0
         return sent
+
+    def _where(self, topic: str) -> dict[str, str]:
+        """Log field naming a route: externalId for a document route, else the topic as before."""
+        external_id = self._external_by_topic.get(topic)
+        return {"external_id": external_id} if external_id else {"topic": topic}
 
     async def _flush_loop(self) -> None:
         while True:

@@ -335,3 +335,40 @@ async def test_fresh_logger_pairs_applies_and_publishes_dated(monkeypatch, tmp_p
     finally:
         pr.set_engine(None)
         await s.close()
+
+
+# --- log lines name a document route by externalId, never by its topic -----------
+
+
+@pytest.mark.parametrize("connected", [True, False])
+async def test_document_route_log_lines_carry_the_external_id_not_the_topic(sync, engine, monkeypatch, connected):
+    monkeypatch.setattr(cs.settings, "digital_twin_enabled", False)
+    sync.set_link(_link())
+    _apply(engine)
+    sync._connected = connected
+    assert await sync.send_reading(
+        sensor_id=1, sensor_name="probe-a", value=20.0, timestamp=datetime(2026, 1, 1, 0, 0, 10, tzinfo=UTC),
+        entity_id=None, attribute=None, output_uid=_TEMP,
+    )
+    with structlog.testing.capture_logs() as logs:
+        await sync.flush_closed(datetime(2026, 1, 1, 0, 2, 0, tzinfo=UTC))
+    events = [e for e in logs if e["event"] in ("Twin window", "Twin window not sent")]
+    assert len(events) == 1 and events[0]["external_id"] == "dev-a" and "topic" not in events[0]
+    assert _APIKEY not in _json.dumps(logs, default=str)
+    sync._window.discard_open()
+    if sync._flush_task:
+        sync._flush_task.cancel()
+
+
+@pytest.mark.parametrize("connected", [True, False])
+async def test_gateway_yaml_route_log_lines_still_carry_the_topic(sync, monkeypatch, connected):
+    monkeypatch.setattr(cs.settings, "digital_twin_publish_interval_s", 60)
+    sync._connected = connected
+    assert await _send(sync, twin="dev-a")
+    with structlog.testing.capture_logs() as logs:
+        await sync.flush_closed(datetime(2026, 1, 1, 0, 2, 0, tzinfo=UTC))
+    events = [e for e in logs if e["event"] in ("Twin window", "Twin window not sent")]
+    assert len(events) == 1 and events[0]["topic"] == TOPIC_A and "external_id" not in events[0]
+    sync._window.discard_open()
+    if sync._flush_task:
+        sync._flush_task.cancel()

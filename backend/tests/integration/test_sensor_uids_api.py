@@ -199,10 +199,21 @@ async def test_import_never_changes_identifiers_of_an_existing_sensor(
     }
     response = await async_client.post("/api/config/import", json={"config": config}, headers=admin_token)
     assert response.status_code == 200, response.text
+    assert response.json()["errors"] == ["acme-k: registers are not imported for an existing sensor"]
     after = (await async_client.get(f"/api/sensors/{sensor['id']}", headers=admin_token)).json()
     assert after["sensor_uid"] == sensor["sensor_uid"]
     assert after["value_output_uid"] == sensor["value_output_uid"]
     assert _uids(after) == _uids(sensor)
+
+
+async def test_import_of_an_existing_sensor_without_registers_reports_no_error(
+    async_client: AsyncClient, admin_token: dict[str, str]
+) -> None:
+    await _create(async_client, admin_token, _body("acme-n", [_reg("temp", 0)]))
+    config = {"version": "1.0", "sensors": [{"name": "acme-n", "description": "edited"}]}
+    response = await async_client.post("/api/config/import", json={"config": config}, headers=admin_token)
+    assert response.status_code == 200, response.text
+    assert response.json()["errors"] == [] and response.json()["updated"] == 1
 
 
 async def test_import_creates_sensor_with_identifiers(

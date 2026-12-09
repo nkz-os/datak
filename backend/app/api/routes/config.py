@@ -226,6 +226,8 @@ async def import_configuration(
 
             if existing:
                 # Update existing sensor
+                if "registers" in sensor_data:
+                    errors.append(f"{name}: registers are not imported for an existing sensor")
                 for key, value in sensor_data.items():
                     if key not in _IMPORT_SKIPPED_KEYS and hasattr(existing, key):
                         setattr(existing, key, value)
