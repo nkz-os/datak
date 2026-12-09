@@ -65,6 +65,8 @@ class CloudSync:
         self._connected = False
         self._reconnecting = False
         self._reconnect_lock = asyncio.Lock()
+        # Serialises restart(): two overlapping stop/start pairs could leak a client.
+        self._lifecycle_lock = asyncio.Lock()
         self._reconnect_attempts = 0
         self._reconnect_task: asyncio.Task[None] | None = None
         self._skip_logged: set[tuple[str, ...]] = set()
@@ -85,6 +87,14 @@ class CloudSync:
         """
         self._link = link
         self._link_loaded = True
+        if link is None:
+            # Back to gateway.yaml: its log lines name topics again, as before the link.
+            self._external_by_topic.clear()
+
+    @property
+    def has_link(self) -> bool:
+        """True while the logger is paired (the publisher follows the platform broker)."""
+        return self._link is not None
 
     def _load_link_once(self) -> None:
         if self._link_loaded:
@@ -148,6 +158,12 @@ class CloudSync:
         except Exception as e:
             self._log.error("Failed to connect to Digital Twin MQTT", error=str(e))
             self._connected = False
+
+    async def restart(self) -> None:
+        """Stop then start, one restart at a time (settings, pairing and reconnect use this)."""
+        async with self._lifecycle_lock:
+            await self.stop()
+            await self.start()
 
     async def stop(self) -> None:
         """Disconnect from the remote MQTT broker."""
@@ -402,8 +418,13 @@ class CloudSync:
                 )
                 await asyncio.sleep(delay)
 
-                await self.stop()
-                await self.start()
+                target = self._target()
+                if not target.enabled or not target.host:
+                    # Switched off or unpaired to a disabled yaml meanwhile: nothing to restore.
+                    self._log.info("Reconnect abandoned: publisher disabled or no host")
+                    break
+
+                await self.restart()
 
                 if self._connected:
                     self._log.info(

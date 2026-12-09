@@ -90,3 +90,32 @@ async def test_save_on_an_unpaired_logger_with_the_flag_on_reconnects(world):
     world.set_link(None)
     await config_module.update_system_config(_body(True), None)  # type: ignore[arg-type]
     assert world.is_healthy and FakeMqtt.instances[-1].kwargs["hostname"] == "broker.example"
+
+
+async def test_save_on_a_paired_logger_that_cannot_connect_retries(world, monkeypatch):
+    class Refusing(FakeMqtt):
+        async def __aenter__(self) -> FakeMqtt:
+            raise OSError("refused")
+
+    monkeypatch.setattr(cs.aiomqtt, "Client", Refusing)
+    world.set_link(_link())
+    await config_module.update_system_config(_body(False), None)  # type: ignore[arg-type]
+    assert not world.is_healthy and world._reconnect_task is not None
+    world._reconnect_task.cancel()
+
+
+async def test_save_on_an_unpaired_logger_that_cannot_connect_does_not_retry(world, monkeypatch):
+    class Refusing(FakeMqtt):
+        async def __aenter__(self) -> FakeMqtt:
+            raise OSError("refused")
+
+    monkeypatch.setattr(cs.aiomqtt, "Client", Refusing)
+    world.set_link(None)
+    await config_module.update_system_config(_body(True), None)  # type: ignore[arg-type]
+    assert not world.is_healthy and world._reconnect_task is None  # as on main
+
+
+def test_has_link_is_public_state(world):
+    assert world.has_link is False
+    world.set_link(_link())
+    assert world.has_link is True

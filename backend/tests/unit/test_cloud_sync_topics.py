@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
@@ -372,3 +373,101 @@ async def test_gateway_yaml_route_log_lines_still_carry_the_topic(sync, monkeypa
     sync._window.discard_open()
     if sync._flush_task:
         sync._flush_task.cancel()
+
+
+async def test_unpair_forgets_the_external_id_map_so_yaml_logs_as_on_main(sync, engine, monkeypatch):
+    monkeypatch.setattr(cs.settings, "digital_twin_publish_interval_s", 60)
+    sync.set_link(_link())
+    _apply(engine)
+    assert await sync.send_reading(
+        sensor_id=1, sensor_name="probe-a", value=1.0, timestamp=_NOW,
+        entity_id=None, attribute=None, output_uid=_TEMP,
+    )
+    assert sync._external_by_topic
+    sync.set_link(None)
+    assert sync._external_by_topic == {}
+    sync._window.discard_open()
+    assert await _send(sync, twin="dev-a")
+    with structlog.testing.capture_logs() as logs:
+        await sync.flush_closed(datetime(2026, 1, 1, 0, 2, 0, tzinfo=UTC))
+    events = [e for e in logs if e["event"] == "Twin window"]
+    assert events and events[0]["topic"] == TOPIC_A and "external_id" not in events[0]
+    sync._window.discard_open()
+    if sync._flush_task:
+        sync._flush_task.cancel()
+
+
+class _Recorder:
+    """aiomqtt client double that records creation and closing."""
+
+    created: list = []
+
+    def __init__(self, **kwargs):
+        self.open = False
+        _Recorder.created.append(self)
+
+    async def __aenter__(self):
+        await asyncio.sleep(0)  # a real connect yields: this is where restarts interleave
+        self.open = True
+        return self
+
+    async def __aexit__(self, *exc):
+        await asyncio.sleep(0)
+        self.open = False
+
+
+async def test_overlapping_restarts_never_leave_an_unclosed_client(monkeypatch):
+    _Recorder.created = []
+    monkeypatch.setattr(cs.aiomqtt, "Client", _Recorder)
+    monkeypatch.setattr(cs.settings, "digital_twin_enabled", True)
+    monkeypatch.setattr(cs.settings, "digital_twin_host", "broker.example")
+    s = cs.CloudSync()
+    s.set_link(None)
+    await s.start()
+    await asyncio.gather(s.restart(), s.restart(), s.restart())
+    live = [c for c in _Recorder.created if c.open]
+    assert len(live) == 1 and live[0] is s._client and s.is_healthy
+    await s.stop()
+    assert not any(c.open for c in _Recorder.created)
+
+
+async def test_unserialised_stop_start_would_leak(monkeypatch):
+    """Negative control: the old pattern, concurrent, leaves clients open."""
+    _Recorder.created = []
+    monkeypatch.setattr(cs.aiomqtt, "Client", _Recorder)
+    monkeypatch.setattr(cs.settings, "digital_twin_enabled", True)
+    monkeypatch.setattr(cs.settings, "digital_twin_host", "broker.example")
+    s = cs.CloudSync()
+    s.set_link(None)
+    await s.start()
+
+    async def old_way():
+        await s.stop()
+        await s.start()
+
+    await asyncio.gather(old_way(), old_way())
+    assert len([c for c in _Recorder.created if c.open]) > 1
+
+
+async def test_reconnect_loop_ends_when_the_target_is_no_longer_enabled(monkeypatch):
+    _Recorder.created = []
+    monkeypatch.setattr(cs, "_BASE_BACKOFF", 0)
+    monkeypatch.setattr(cs.aiomqtt, "Client", _Recorder)
+    monkeypatch.setattr(cs.settings, "digital_twin_enabled", False)
+    monkeypatch.setattr(cs.settings, "digital_twin_host", "broker.example")
+    s = cs.CloudSync()
+    s.set_link(_link())  # enabled through the link
+    s._trigger_reconnect()
+    s.set_link(None)  # unpaired to a disabled yaml before the first attempt
+    await asyncio.wait_for(s._reconnect_task, timeout=5)  # ends, instead of looping for ever
+    assert s._reconnecting is False and _Recorder.created == []
+
+
+async def test_reconnect_loop_ends_when_the_host_is_gone(monkeypatch):
+    monkeypatch.setattr(cs, "_BASE_BACKOFF", 0)
+    monkeypatch.setattr(cs.settings, "digital_twin_enabled", True)
+    monkeypatch.setattr(cs.settings, "digital_twin_host", "")
+    s = cs.CloudSync()
+    s.set_link(None)
+    s._trigger_reconnect()
+    await asyncio.wait_for(s._reconnect_task, timeout=5)

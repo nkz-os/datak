@@ -91,8 +91,9 @@ async def update_system_config(
 
     # Restart Cloud Sync; start() decides from the effective target (a paired logger
     # publishes regardless of the yaml flag, an unpaired one stays stopped when it is off).
-    await cloud_sync.stop()
-    await cloud_sync.start()
+    await cloud_sync.restart()
+    if cloud_sync.has_link:
+        cloud_sync.retry_if_down()  # an unpaired logger is left as on main: no retry
 
     return body
 
