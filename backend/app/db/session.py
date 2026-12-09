@@ -2,7 +2,9 @@
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
+import structlog
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -10,7 +12,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.config import get_settings
-from app.core.install_id import get_install_id
+from app.core.install_id import INSTALL_ID_FILENAME, get_install_id
 from app.db.schema_upgrade import (
     add_missing_register_columns,
     add_missing_uid_columns,
@@ -19,6 +21,7 @@ from app.db.schema_upgrade import (
 from app.models.base import Base
 
 settings = get_settings()
+logger = structlog.get_logger()
 
 # Create async engine with SQLite WAL mode for better concurrency
 engine = create_async_engine(
@@ -43,9 +46,18 @@ async def init_db() -> None:
         # create_all never alters an existing table: add newer columns (expand only).
         await conn.run_sync(add_missing_register_columns)
         await conn.run_sync(add_missing_uid_columns)
-        # Raises on a damaged install id file: better no start than new identifiers.
-        install_id = get_install_id(settings.data_dir)
-        await conn.run_sync(lambda sync_conn: backfill_uids(sync_conn, install_id))
+        try:
+            install_id = get_install_id(settings.data_dir)
+        except RuntimeError as exc:
+            # Safe state: keep reading and storing locally, only the platform link degrades.
+            # The file is left untouched; identifiers stay NULL until it is restored.
+            logger.error(
+                "Install id unusable: identifier backfill skipped",
+                path=str(Path(settings.data_dir) / INSTALL_ID_FILENAME),
+                error_type=type(exc).__name__,
+            )
+        else:
+            await conn.run_sync(lambda sync_conn: backfill_uids(sync_conn, install_id))
 
     # Seed default admin user if not exists
     async with async_session_factory() as session:

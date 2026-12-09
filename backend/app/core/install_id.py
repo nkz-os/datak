@@ -22,13 +22,22 @@ def get_install_id(data_dir: Path) -> str:
 
     path.parent.mkdir(parents=True, exist_ok=True)
     new_id = str(uuid.uuid4())
+    # Write the complete id to a private temporary file first, then publish it with a
+    # hard link: the link fails if the target exists, and the target is never seen
+    # empty or half written, even if this process dies in between.
+    tmp_path = path.with_name(f"{INSTALL_ID_FILENAME}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        # O_EXCL: two processes starting together never overwrite each other's id.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return _parse(path)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(new_id + "\n")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(new_id + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp_path, path)
+        except FileExistsError:
+            return _parse(path)  # another process published first; its id wins
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return new_id
 
 

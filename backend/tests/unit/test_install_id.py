@@ -32,3 +32,26 @@ def test_install_id_corrupt_file_raises(tmp_path: Path, content: str) -> None:
     with pytest.raises(RuntimeError):
         get_install_id(tmp_path)
     assert path.read_text() == content  # never silently regenerated
+
+
+def test_install_id_leaves_no_temporary_file(tmp_path: Path) -> None:
+    get_install_id(tmp_path)
+    assert [p.name for p in tmp_path.iterdir()] == ["install_id"]
+    assert stat.S_IMODE((tmp_path / "install_id").stat().st_mode) == 0o600
+
+
+def test_install_id_file_appearing_during_creation_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Another process publishes its id between our existence check and our link."""
+    import os
+
+    other = "00000000-0000-4000-8000-0000000000aa"
+    real_link = os.link
+
+    def racing_link(src: str | Path, dst: str | Path, *args: object, **kwargs: object) -> None:
+        Path(dst).write_text(other + "\n")
+        real_link(src, dst, *args, **kwargs)  # type: ignore[arg-type]  # fails: target exists
+
+    monkeypatch.setattr(os, "link", racing_link)
+    assert get_install_id(tmp_path) == other
+    assert (tmp_path / "install_id").read_text().strip() == other
+    assert [p.name for p in tmp_path.iterdir()] == ["install_id"]  # temporary file removed

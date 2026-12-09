@@ -6,6 +6,8 @@ and running it again is a no-op.
 
 from __future__ import annotations
 
+import uuid
+
 import structlog
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
@@ -97,6 +99,25 @@ def backfill_uids(conn: Connection, install_id: str) -> int:
     from app.core.platform_wire import output_uid, sensor_uid, value_output_uid
 
     changed = 0
+    # A derived value can already be held by another row (a sensor renamed, then its old
+    # name reused): two rows never share an identifier, so such a row gets a random one.
+    used: dict[str, set[str]] = {
+        column: {
+            row[0]
+            for row in conn.execute(text(f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL"))
+        }
+        for table, column in (
+            ("sensors", "sensor_uid"),
+            ("sensors", "value_output_uid"),
+            ("sensor_registers", "output_uid"),
+        )
+    }
+
+    def unused(column: str, derived: str) -> str:
+        value = derived if derived not in used[column] else str(uuid.uuid4())
+        used[column].add(value)
+        return value
+
     sensors = conn.execute(
         text("SELECT id, name, sensor_uid, value_output_uid FROM sensors ORDER BY id")
     ).all()
@@ -104,7 +125,7 @@ def backfill_uids(conn: Connection, install_id: str) -> int:
         if current_uid is None:
             conn.execute(
                 text("UPDATE sensors SET sensor_uid = :uid WHERE id = :id AND sensor_uid IS NULL"),
-                {"uid": sensor_uid(install_id, name), "id": sensor_id},
+                {"uid": unused("sensor_uid", sensor_uid(install_id, name)), "id": sensor_id},
             )
             changed += 1
         if current_value_uid is None:
@@ -113,7 +134,7 @@ def backfill_uids(conn: Connection, install_id: str) -> int:
                     "UPDATE sensors SET value_output_uid = :uid "
                     "WHERE id = :id AND value_output_uid IS NULL"
                 ),
-                {"uid": value_output_uid(install_id, name), "id": sensor_id},
+                {"uid": unused("value_output_uid", value_output_uid(install_id, name)), "id": sensor_id},
             )
             changed += 1
 
@@ -132,7 +153,9 @@ def backfill_uids(conn: Connection, install_id: str) -> int:
                 "UPDATE sensor_registers SET output_uid = :uid "
                 "WHERE id = :id AND output_uid IS NULL"
             ),
-            {"uid": output_uid(install_id, names[sensor_id], register_name, k), "id": register_id},
+            {"uid": unused(
+                    "output_uid", output_uid(install_id, names[sensor_id], register_name, k)
+                ), "id": register_id},
         )
         changed += 1
     if changed:

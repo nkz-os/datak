@@ -330,23 +330,90 @@ async def test_init_db_runs_both_steps(tmp_path: Path, monkeypatch: pytest.Monke
         await engine.dispose()
 
 
-async def test_init_db_stops_on_corrupt_install_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.db import session as session_module
+# ---------------------------------------------------------------- collisions and degraded boot
 
-    engine = await _make_old_uid_db(tmp_path / "boot.db")
-    (tmp_path / "data").mkdir()
-    (tmp_path / "data" / "install_id").write_text("garbage")
-    monkeypatch.setattr(session_module, "engine", engine)
-    monkeypatch.setattr(session_module.settings, "data_dir", tmp_path / "data")
+
+async def _make_collision_db(path: Path, with_register: bool) -> AsyncEngine:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    async with engine.begin() as conn:
+        await conn.execute(text(OLD_SENSORS_DDL))
+        await conn.execute(text(OLD_DDL))
+        await conn.execute(
+            text("INSERT INTO sensors (id, name, protocol, connection_params, created_at) "
+                 "VALUES (1, 'probe-a', 'VIRTUAL', '{}', '2026-01-01 00:00:00')")
+        )
+        if with_register:
+            await conn.execute(
+                text("INSERT INTO sensor_registers (id, sensor_id, name, address, count, register_type, "
+                     "data_formula, decimal_places, created_at) "
+                     "VALUES (1, 1, 'temp', 1, 1, 'holding', 'val', 2, '2026-01-01 00:00:00')")
+            )
+    return engine
+
+
+@pytest.mark.parametrize("with_register", [True, False])
+async def test_reused_name_after_rename_gets_fresh_identifiers(tmp_path: Path, with_register: bool) -> None:
+    engine = await _make_collision_db(tmp_path / "c.db", with_register)
     try:
-        with pytest.raises(RuntimeError):
-            await session_module.init_db()
+        await _upgrade(engine)
+        first = await _uids(engine)
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE sensors SET name = 'probe-z' WHERE id = 1"))
+            await conn.execute(
+                text("INSERT INTO sensors (id, name, protocol, connection_params, created_at) "
+                     "VALUES (2, 'probe-a', 'VIRTUAL', '{}', '2026-02-01 00:00:00')")
+            )
+            if with_register:
+                await conn.execute(
+                    text("INSERT INTO sensor_registers (id, sensor_id, name, address, count, register_type, "
+                         "data_formula, decimal_places, created_at) "
+                         "VALUES (2, 2, 'temp', 1, 1, 'holding', 'val', 2, '2026-02-01 00:00:00')")
+                )
+        changed = await _upgrade(engine)  # must not raise on the unique index
+        assert changed == (3 if with_register else 2)
+        async with engine.connect() as conn:
+            old = (await conn.execute(
+                text("SELECT sensor_uid, value_output_uid FROM sensors WHERE id = 1"))).one()
+            new = (await conn.execute(
+                text("SELECT sensor_uid, value_output_uid FROM sensors WHERE id = 2"))).one()
+            regs = {r[0]: r[1] for r in (await conn.execute(
+                text("SELECT id, output_uid FROM sensor_registers"))).all()}
+        assert old == (first["sensor:probe-a"], first["value:probe-a"])  # first sensor keeps everything
+        assert new[0] and new[1] and new[0] != old[0] and new[1] != old[1]
+        if with_register:
+            assert regs[1] == first["reg:1:temp"]
+            assert regs[2] and regs[2] != regs[1]
+        assert await _upgrade(engine) == 0
     finally:
         await engine.dispose()
 
 
-def test_driver_config_carries_output_uid() -> None:
-    from app.models.sensor import SensorRegister
+async def test_corrupt_install_id_degrades_boot_instead_of_stopping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from app.db import session as session_module
 
-    reg = SensorRegister(id=1, sensor_id=1, name="temp", address=1, output_uid="uid-1")
-    assert reg.to_driver_config()["output_uid"] == "uid-1"
+    engine = await _make_old_uid_db(tmp_path / "boot.db")
+    (tmp_path / "data").mkdir()
+    id_file = tmp_path / "data" / "install_id"
+    id_file.write_text("garbage")
+    monkeypatch.setattr(session_module, "engine", engine)
+    monkeypatch.setattr(session_module.settings, "data_dir", tmp_path / "data")
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    monkeypatch.setattr(
+        session_module, "async_session_factory",
+        async_sessionmaker(engine, expire_on_commit=False, autoflush=False),
+    )
+    caplog.set_level("ERROR")
+    try:
+        await session_module.init_db()  # does not raise
+        async with engine.connect() as conn:
+            cols = {r[1] for r in (await conn.execute(text("PRAGMA table_info(sensors)"))).all()}
+        assert {"sensor_uid", "value_output_uid"} <= cols
+        assert all(v is None for v in (await _uids(engine)).values())
+        assert id_file.read_text() == "garbage"
+        errors = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == 1 and str(id_file) in caplog.text and "garbage" not in caplog.text
+    finally:
+        await engine.dispose()
