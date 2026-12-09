@@ -21,6 +21,10 @@ MAX_DECLARATION_BYTES = 1_048_576
 MAX_SENSORS = 256
 MAX_OUTPUTS_PER_SENSOR = 256
 EXTERNAL_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+# Same bounds as gateway.yaml and the same statistic names as the window aggregator.
+MIN_WINDOW_S = 60
+MAX_WINDOW_S = 86_400
+STATISTIC_NAMES = frozenset({"mean", "sum", "min", "max", "last", "stddev"})
 
 _APIKEY_FORBIDDEN = re.compile(r"[+#/\s]")
 
@@ -77,8 +81,11 @@ def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _malformed(problem: str) -> Rejection:
-    return Rejection("malformed", [{"problem": problem}])
+def _malformed(problem: str, name: str | None = None) -> Rejection:
+    detail = {"problem": problem}
+    if name is not None:
+        detail["name"] = name
+    return Rejection("malformed", [detail])
 
 
 def _check_shape(doc: object) -> Rejection | None:
@@ -102,9 +109,12 @@ def _check_shape(doc: object) -> Rejection | None:
         window = device.get("windowSeconds")
         if window is not None and not _is_int(window):
             return _malformed("windowSeconds")
+        if window is not None and not MIN_WINDOW_S <= window <= MAX_WINDOW_S:
+            return _malformed("window_out_of_range", device["externalId"])
         outputs = device.get("outputs")
         if not isinstance(outputs, list):
             return _malformed("outputs")
+        published: set[str] = set()
         for entry in outputs:
             if not isinstance(entry, dict):
                 return _malformed("outputs")
@@ -116,6 +126,12 @@ def _check_shape(doc: object) -> Rejection | None:
                 isinstance(k, str) and isinstance(v, str) for k, v in stats.items()
             ):
                 return _malformed("statistics")
+            if not set(stats) <= STATISTIC_NAMES:
+                return _malformed("unknown_statistic", device["externalId"])
+            keys = set(stats.values()) or {entry["key"]}
+            if keys & published:
+                return _malformed("duplicate_key", device["externalId"])
+            published |= keys
     return None
 
 

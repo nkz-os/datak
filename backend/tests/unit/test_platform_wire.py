@@ -130,6 +130,64 @@ def test_malformed(mutate):
     assert evaluate_routing([], _known(), set()).reason == "malformed"  # type: ignore[arg-type, union-attr]
 
 
+def _problem(doc):
+    r = evaluate_routing(doc, _known(), set())
+    assert r is not None and r.reason == "malformed"
+    return r.details
+
+
+@pytest.mark.parametrize("window", [59, 86401, 0, -5, 10**9])
+def test_window_out_of_range_is_malformed(window):
+    doc = _routing()
+    doc["devices"][0]["windowSeconds"] = window
+    assert _problem(doc) == [{"problem": "window_out_of_range", "name": "dev-a"}]
+
+
+@pytest.mark.parametrize("window", [None, 60, 3600, 86400])
+def test_window_in_range_or_null_passes(window):
+    doc = _routing()
+    doc["devices"][0]["windowSeconds"] = window
+    assert evaluate_routing(doc, _known(), set()) is None
+
+
+def test_unknown_statistic_is_malformed():
+    doc = _routing()
+    doc["devices"][0]["outputs"][0]["statistics"] = {"median": "t"}
+    assert _problem(doc) == [{"problem": "unknown_statistic", "name": "dev-a"}]
+
+
+@pytest.mark.parametrize("name", ["mean", "sum", "min", "max", "last", "stddev"])
+def test_every_known_statistic_passes(name):
+    doc = _routing()
+    doc["devices"][0]["outputs"][0]["statistics"] = {name: "t"}
+    assert evaluate_routing(doc, _known(), set()) is None
+
+
+def test_two_entries_publishing_the_same_key_is_malformed():
+    doc = _routing()
+    doc["devices"][0]["outputs"][1]["key"] = "t"  # "h" -> "t": the first entry publishes "t" too
+    assert _problem(doc) == [{"problem": "duplicate_key", "name": "dev-a"}]
+
+
+def test_a_statistic_key_colliding_with_a_plain_key_is_malformed():
+    doc = _routing()
+    doc["devices"][0]["outputs"][1]["key"] = "tMax"  # the first entry publishes "tMax" as a statistic
+    assert _problem(doc) == [{"problem": "duplicate_key", "name": "dev-a"}]
+
+
+def test_the_same_key_on_two_devices_is_allowed():
+    doc = _routing()
+    doc["devices"][1]["outputs"][0]["key"] = "t"  # dev-b is another device
+    assert evaluate_routing(doc, _known(), set()) is None
+
+
+def test_an_entry_with_statistics_does_not_publish_its_plain_key():
+    doc = _routing()
+    doc["devices"][0]["outputs"][1]["key"] = "mean-unrelated"
+    doc["devices"][0]["outputs"][0]["key"] = "h"  # entry 0 has statistics, so "h" is not published by it
+    assert evaluate_routing(doc, _known(), set()) is None
+
+
 def test_output_in_removed_and_devices():
     doc = _routing()
     doc["removed"].append(OUT_TEMP)
