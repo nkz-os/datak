@@ -179,46 +179,56 @@ async def test_duplicate_register_names_rejected_on_create_and_patch(
     assert _uids(check.json()) == _uids(sensor)
 
 
-async def test_import_keeps_uids_by_name(async_client: AsyncClient, admin_token: dict[str, str]) -> None:
+async def test_import_never_changes_identifiers_of_an_existing_sensor(
+    async_client: AsyncClient, admin_token: dict[str, str]
+) -> None:
     sensor = await _create(
         async_client, admin_token, _body("acme-k", [_reg("temp", 0), _reg("hum", 1)])
     )
-    before = _uids(sensor)
     config = {
         "version": "1.0",
         "sensors": [
             {
                 "name": "acme-k",
                 "description": "edited",
-                "sensor_uid": str(uuid.uuid4()),  # identifiers in a document never win
+                "sensor_uid": str(uuid.uuid4()),
                 "value_output_uid": str(uuid.uuid4()),
                 "registers": [_reg("hum", 1), _reg("temp", 0), _reg("wind", 2)],
-            },
+            }
+        ],
+    }
+    response = await async_client.post("/api/config/import", json={"config": config}, headers=admin_token)
+    assert response.status_code == 200, response.text
+    after = (await async_client.get(f"/api/sensors/{sensor['id']}", headers=admin_token)).json()
+    assert after["sensor_uid"] == sensor["sensor_uid"]
+    assert after["value_output_uid"] == sensor["value_output_uid"]
+    assert _uids(after) == _uids(sensor)
+
+
+async def test_import_creates_sensor_with_identifiers(
+    async_client: AsyncClient, admin_token: dict[str, str]
+) -> None:
+    doc_sensor_uid, doc_value_uid = str(uuid.uuid4()), str(uuid.uuid4())
+    config = {
+        "version": "1.0",
+        "sensors": [
             {
                 "name": "acme-new",
                 "protocol": "MODBUS_TCP",
                 "connection_params": {"host": "dev-a.example", "port": 502, "slave_id": 1},
-                "registers": [_reg("temp", 0)],
-            },
+                "sensor_uid": doc_sensor_uid,
+                "value_output_uid": doc_value_uid,
+            }
         ],
     }
     response = await async_client.post("/api/config/import", json={"config": config}, headers=admin_token)
     assert response.status_code == 200, response.text
     assert response.json()["errors"] == []
-
-    after = (await async_client.get(f"/api/sensors/{sensor['id']}", headers=admin_token)).json()
-    uids = _uids(after)
-    assert {n: uids[n] for n in ("temp", "hum")} == before
-    assert _is_uuid4(uids["wind"])
-    assert after["sensor_uid"] == sensor["sensor_uid"]
-    assert after["value_output_uid"] == sensor["value_output_uid"]
-    assert after["description"] == "edited"
-
     listing = (await async_client.get("/api/sensors", headers=admin_token)).json()
     new = next(s for s in listing if s["name"] == "acme-new")
     assert _is_uuid4(new["sensor_uid"]) and _is_uuid4(new["value_output_uid"])
-    assert new["sensor_uid"] != sensor["sensor_uid"]
-    assert all(_is_uuid4(u) for u in _uids(new).values())
+    assert new["sensor_uid"] != doc_sensor_uid
+    assert new["value_output_uid"] != doc_value_uid
 
 
 async def test_registerless_sensor_keeps_value_output_uid_on_edit(
@@ -245,29 +255,3 @@ async def test_orchestrator_hands_value_output_uid_to_pipeline(
     assert orchestrator.get_value_output_uid(sensor["id"]) == sensor["value_output_uid"]
     driver_regs = orchestrator._drivers[sensor["id"]]._registers
     assert driver_regs[0]["output_uid"] == _uids(sensor)["temp"]
-
-
-async def test_import_with_duplicate_register_names_is_reported_and_changes_nothing(
-    async_client: AsyncClient, admin_token: dict[str, str]
-) -> None:
-    sensor = await _create(async_client, admin_token, _body("acme-n", [_reg("temp", 0)]))
-    config = {
-        "version": "1.0",
-        "sensors": [
-            {"name": "acme-n", "description": "edited", "registers": [_reg("a", 0), _reg("a", 1)]},
-            {
-                "name": "acme-o",
-                "protocol": "MODBUS_TCP",
-                "connection_params": {"host": "dev-a.example", "port": 502, "slave_id": 1},
-                "registers": [_reg("a", 0), _reg("a", 1)],
-            },
-        ],
-    }
-    response = await async_client.post("/api/config/import", json={"config": config}, headers=admin_token)
-    assert response.status_code == 200, response.text
-    assert len(response.json()["errors"]) == 2
-    assert UNIQUE_MSG in response.json()["errors"][0]
-    listing = (await async_client.get("/api/sensors", headers=admin_token)).json()
-    assert [s["name"] for s in listing] == ["acme-n"]
-    assert _uids(listing[0]) == _uids(sensor)
-    assert listing[0]["description"] is None

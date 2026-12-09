@@ -11,9 +11,8 @@ from sqlalchemy import func, select
 
 from app.api.deps import AdminUser, CurrentUser, DbSession
 from app.config import get_settings
-from app.core.output_identity import OutputIdentityError, assign_output_uids
 from app.models.audit import AuditAction, AuditLog, ConfigVersion
-from app.models.sensor import Sensor, SensorRegister
+from app.models.sensor import Sensor
 from app.services.buffer import buffer_queue
 from app.services.cloud_sync import cloud_sync
 from app.services.csv_engine import csv_generator
@@ -186,44 +185,8 @@ async def export_configuration(
     return config
 
 
-_IMPORT_IGNORED_KEYS = frozenset({"id", "sensor_uid", "value_output_uid"})
-
-
-def _build_registers(
-    register_defs: list[dict[str, Any]], output_uids: list[str]
-) -> list[SensorRegister]:
-    """Register rows from an imported document, columns taken by name only."""
-    columns = {
-        c.key
-        for c in SensorRegister.__table__.columns
-        if c.key not in {"id", "sensor_id", "output_uid", "last_value", "last_raw_value"}
-    }
-    return [
-        SensorRegister(
-            output_uid=output_uid,
-            **{k: v for k, v in reg.items() if k in columns},
-        )
-        for reg, output_uid in zip(register_defs, output_uids, strict=True)
-    ]
-
-
-def _output_uids_for(sensor: Sensor | None, register_defs: list[dict[str, Any]]) -> list[str]:
-    """Identifiers for imported registers: kept by name, a document's own uids never win."""
-    try:
-        return assign_output_uids(
-            [(r.name, r.output_uid) for r in sensor.registers] if sensor else [],
-            [{"name": reg["name"]} for reg in register_defs],
-        )
-    except OutputIdentityError as e:
-        raise ValueError(str(e)) from None
-
-
-async def _replace_registers(
-    db: DbSession, sensor: Sensor, register_defs: list[dict[str, Any]]
-) -> None:
-    """Replace a sensor's registers, keeping identifiers by name."""
-    sensor.registers = _build_registers(register_defs, _output_uids_for(sensor, register_defs))
-    await db.flush()
+# Identifiers are never taken from a document.
+_IDENTIFIER_KEYS = ("sensor_uid", "value_output_uid")
 
 
 @router.post("/import")
@@ -260,36 +223,20 @@ async def import_configuration(
             )
             existing = result.scalar_one_or_none()
 
-            # Identifiers are never taken from a document: an existing sensor keeps
-            # its own, a new one gets fresh ones.
-            fields = {
-                key: value
-                for key, value in sensor_data.items()
-                if key not in _IMPORT_IGNORED_KEYS
-            }
-            register_defs = fields.pop("registers", None)
-
             if existing:
-                # Update existing sensor (registers first: it may refuse the document)
-                if register_defs is not None:
-                    await _replace_registers(db, existing, register_defs)
-                for key, value in fields.items():
-                    if key != "name" and hasattr(existing, key):
+                # Update existing sensor
+                for key, value in sensor_data.items():
+                    if key not in ("name", *_IDENTIFIER_KEYS) and hasattr(existing, key):
                         setattr(existing, key, value)
                 existing.updated_at = datetime.utcnow()
                 updated += 1
             else:
                 # Create new sensor
-                new_registers = (
-                    _build_registers(register_defs, _output_uids_for(None, register_defs))
-                    if register_defs
-                    else []
-                )
+                fields = {k: v for k, v in sensor_data.items() if k not in _IDENTIFIER_KEYS}
                 sensor = Sensor(
                     **fields,
                     sensor_uid=str(uuid.uuid4()),
                     value_output_uid=str(uuid.uuid4()),
-                    registers=new_registers,
                 )
                 db.add(sensor)
                 imported += 1
