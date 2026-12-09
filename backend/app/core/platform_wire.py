@@ -119,6 +119,7 @@ def _check_shape(doc: object) -> Rejection | None:
         if not isinstance(outputs, list):
             return _malformed("outputs")
         published: set[str] = set()
+        entry_keys: set[str] = set()
         for entry in outputs:
             if not isinstance(entry, dict):
                 return _malformed("outputs")
@@ -133,8 +134,10 @@ def _check_shape(doc: object) -> Rejection | None:
             if not set(stats) <= STATISTIC_NAMES:
                 return _malformed("unknown_statistic", device["externalId"])
             keys = set(stats.values()) or {entry["key"]}
-            if keys & published:
+            # Rule 4: the window is kept per entry key, so two entries sharing one would merge.
+            if entry["key"] in entry_keys or keys & published:
                 return _malformed("duplicate_key", device["externalId"])
+            entry_keys.add(entry["key"])
             published |= keys
     return None
 

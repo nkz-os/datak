@@ -181,10 +181,17 @@ def test_the_same_key_on_two_devices_is_allowed():
     assert evaluate_routing(doc, _known(), set()) is None
 
 
-def test_an_entry_with_statistics_does_not_publish_its_plain_key():
+def test_two_entries_with_the_same_key_but_different_statistics_are_malformed():
     doc = _routing()
-    doc["devices"][0]["outputs"][1]["key"] = "mean-unrelated"
-    doc["devices"][0]["outputs"][0]["key"] = "h"  # entry 0 has statistics, so "h" is not published by it
+    first, second = doc["devices"][0]["outputs"]
+    first["key"], first["statistics"] = "t", {"mean": "tA"}
+    second["key"], second["statistics"] = "t", {"mean": "tB"}
+    assert _problem(doc) == [{"problem": "duplicate_key", "name": "dev-a"}]
+
+
+def test_several_statistics_inside_one_entry_pass():
+    doc = _routing()
+    doc["devices"][0]["outputs"][0]["statistics"] = {"mean": "a", "last": "b", "sum": "c"}
     assert evaluate_routing(doc, _known(), set()) is None
 
 

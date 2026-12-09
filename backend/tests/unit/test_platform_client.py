@@ -405,3 +405,15 @@ async def test_a_body_exactly_at_the_cap_is_read():
     assert len(body) <= platform_client.MAX_RESPONSE_BYTES
     async with make_client(lambda request: httpx.Response(200, content=body)) as client:
         assert (await client.get_routing(None, None, "d"))["status"] == "none"
+
+
+async def test_every_call_asks_for_an_uncompressed_body():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"status": "none"})
+
+    async with make_client(handler) as client:
+        await client.get_routing(None, None, "d")
+    assert seen[0].headers["accept-encoding"] == "identity"

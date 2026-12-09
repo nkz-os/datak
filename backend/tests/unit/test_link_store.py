@@ -165,3 +165,35 @@ def test_effective_mqtt_paired_is_enabled_and_dated_with_default_settings() -> N
     assert t.send_timestamp is True
     assert t.password == "pw-SECRET"
     assert effective_mqtt(s, _link(mqtt_password=None)).password is None
+
+
+@pytest.fixture
+def untraversable(tmp_path: Path):
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root can traverse any directory")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    yield locked / "data"
+    locked.chmod(0o700)
+
+
+def test_load_link_in_an_untraversable_directory_raises_runtime_error(untraversable: Path) -> None:
+    with pytest.raises(RuntimeError):
+        LinkStore(untraversable).load_link()
+
+
+def test_applied_probe_in_an_untraversable_directory_never_raises(untraversable: Path) -> None:
+    store = LinkStore(untraversable)
+    assert store.load_applied() is None
+    assert store.applied_is_corrupt() is True  # unreadable counts as lost, never as an exception
+
+
+def test_missing_files_are_still_simply_absent(tmp_path: Path) -> None:
+    store = LinkStore(tmp_path / "nothing-here")
+    assert store.load_link() is None and store.load_applied() is None and not store.applied_is_corrupt()
+    (tmp_path / "afile").write_text("x")
+    under_a_file = LinkStore(tmp_path / "afile" / "data")
+    assert under_a_file.load_link() is None and under_a_file.load_applied() is None

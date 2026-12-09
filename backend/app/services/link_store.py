@@ -95,11 +95,11 @@ class LinkStore:
     # -- link (secrets) --------------------------------------------------------
 
     def load_link(self) -> LinkState | None:
-        if not self._link_path.exists():
-            return None
         try:
             raw = self._link_path.read_text(encoding="utf-8")
             return LinkState.model_validate_json(raw)
+        except (FileNotFoundError, NotADirectoryError):
+            return None  # no file (a probe such as exists() could itself raise PermissionError)
         except (OSError, UnicodeDecodeError, ValidationError, ValueError) as exc:
             # Type only: never put file content or validation input in the message.
             raise RuntimeError(
@@ -116,11 +116,11 @@ class LinkStore:
     # -- applied routing document ---------------------------------------------
 
     def _read_applied(self) -> tuple[AppliedRouting | None, bool]:
-        if not self._applied_path.exists():
-            return None, False
         try:
             raw = self._applied_path.read_text(encoding="utf-8")
             return AppliedRouting.model_validate_json(raw), False
+        except (FileNotFoundError, NotADirectoryError):
+            return None, False
         except (OSError, UnicodeDecodeError, ValidationError, ValueError):
             return None, True
 

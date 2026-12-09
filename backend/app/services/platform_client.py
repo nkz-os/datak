@@ -103,6 +103,8 @@ class PlatformClient:
             trust_env=False,
             timeout=TIMEOUT_SECONDS,
             follow_redirects=False,
+            # The byte cap counts what is received, so no compression.
+            headers={"Accept-Encoding": "identity"},
             transport=transport,
         )
 
