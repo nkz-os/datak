@@ -179,8 +179,8 @@ class CloudSync:
 
         final_attr = attribute or _get_sdm_attribute(sensor_name)
         engine = get_engine()
-        if engine is not None and engine.has_document:
-            # An applied platform document decides everything; no guessing for outputs it lacks.
+        if self._link is not None and engine is not None and engine.has_document:
+            # Only a paired logger takes this path. An applied platform document decides everything; no guessing for outputs it lacks.
             publication = engine.route_for(output_uid) if output_uid else None
             if publication is None:
                 self._skip_once(

@@ -15,7 +15,17 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import make_asgi_app
 
-from app.api.routes import auth, automation, config, export, report_jobs, sensors, system, websocket
+from app.api.routes import (
+    auth,
+    automation,
+    config,
+    export,
+    platform_link,
+    report_jobs,
+    sensors,
+    system,
+    websocket,
+)
 from app.config import get_settings
 from app.db.influx import influx_client
 from app.db.session import close_db, init_db
@@ -27,6 +37,7 @@ from app.services.cloud_sync import cloud_sync
 from app.services.command_listener import command_listener
 from app.services.csv_engine import csv_generator
 from app.services.orchestrator import orchestrator
+from app.services.platform_link import platform_link as platform_link_service
 from app.services.telemetry_pipeline import telemetry_pipeline
 
 settings = get_settings()
@@ -188,6 +199,9 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     await cloud_sync.start()
     logger.info("Cloud sync started")
 
+    await platform_link_service.start()
+    logger.info("Platform link started")
+
     await telemetry_pipeline.start()
     logger.info("Telemetry pipeline started")
 
@@ -215,6 +229,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     await automation_engine.stop()
     await command_listener.stop()
     await telemetry_pipeline.stop()
+    await platform_link_service.stop()
     await cloud_sync.close()
     await csv_generator.stop()
     await buffer_queue.stop()
@@ -254,6 +269,7 @@ app.include_router(system.router, prefix="/api")
 app.include_router(report_jobs.router, prefix="/api")
 app.include_router(export.router, prefix="/api")
 app.include_router(automation.router, prefix="/api")
+app.include_router(platform_link.router, prefix="/api")
 app.include_router(websocket.router)
 
 # Mount Prometheus metrics

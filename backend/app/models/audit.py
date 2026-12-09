@@ -30,6 +30,10 @@ class AuditAction(StrEnum):
     CONFIG_IMPORT = "CONFIG_IMPORT"
     CONFIG_ROLLBACK = "CONFIG_ROLLBACK"
 
+    # Platform link (records that it happened, never its content)
+    PLATFORM_PAIR = "PLATFORM_PAIR"
+    PLATFORM_UNPAIR = "PLATFORM_UNPAIR"
+
     # System
     SYSTEM_START = "SYSTEM_START"
     SYSTEM_STOP = "SYSTEM_STOP"
