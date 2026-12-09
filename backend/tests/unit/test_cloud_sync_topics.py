@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -386,7 +386,6 @@ async def test_unpair_forgets_the_external_id_map_so_yaml_logs_as_on_main(sync, 
     assert sync._external_by_topic
     sync.set_link(None)
     assert sync._external_by_topic == {}
-    sync._window.discard_open()
     assert await _send(sync, twin="dev-a")
     with structlog.testing.capture_logs() as logs:
         await sync.flush_closed(datetime(2026, 1, 1, 0, 2, 0, tzinfo=UTC))
@@ -395,6 +394,77 @@ async def test_unpair_forgets_the_external_id_map_so_yaml_logs_as_on_main(sync, 
     sync._window.discard_open()
     if sync._flush_task:
         sync._flush_task.cancel()
+
+
+_DOC_TOPIC = f"/{_APIKEY}/dev-a/attrs"
+
+
+async def _document_reading(sync):
+    return await sync.send_reading(
+        sensor_id=1, sensor_name="probe-a", value=20.0, timestamp=_NOW,
+        entity_id=None, attribute=None, output_uid=_TEMP,
+    )
+
+
+def _stop_flusher(sync):
+    if sync._flush_task:
+        sync._flush_task.cancel()
+
+
+async def test_unpair_drops_open_document_windows_with_yaml_off(sync, engine, monkeypatch):
+    monkeypatch.setattr(cs.settings, "digital_twin_enabled", False)
+    sync.set_link(_link())
+    _apply(engine)
+    assert await _document_reading(sync)
+    with structlog.testing.capture_logs() as logs:
+        sync.set_link(None)
+        sync._connected = False  # unpairing to a disabled yaml stops the publisher
+        sent = await sync.flush_closed(_NOW + timedelta(hours=1))
+    assert sent == 0 and sync._client.publish.await_count == 0
+    assert _APIKEY not in _json.dumps(logs, default=str)
+    assert [e for e in logs if e["event"] == "Twin window not sent"] == []
+    dropped = [e for e in logs if "dropped" in e["event"].lower()]
+    assert dropped and dropped[0]["count"] == 1
+    _stop_flusher(sync)
+
+
+async def test_unpair_with_yaml_on_keeps_yaml_windows_and_drops_document_ones(sync, engine, monkeypatch):
+    monkeypatch.setattr(cs.settings, "digital_twin_publish_interval_s", 60)
+    sync.set_link(_link())
+    _apply(engine)
+    assert await _document_reading(sync)
+    sync.set_link(None)
+    assert await _send(sync, twin="dev-a")  # the yaml route's own window
+    with structlog.testing.capture_logs() as logs:
+        sent = await sync.flush_closed(_NOW + timedelta(hours=1))
+    topics = [c.args[0] for c in sync._client.publish.await_args_list]
+    assert sent == 1 and topics == [TOPIC_A]
+    assert _APIKEY not in _json.dumps([e for e in logs if e["event"] != "Twin window"], default=str)
+    _stop_flusher(sync)
+
+
+async def test_repair_with_another_apikey_drops_the_old_document_windows(sync, engine, monkeypatch):
+    monkeypatch.setattr(cs.settings, "digital_twin_enabled", False)
+    sync.set_link(_link())
+    _apply(engine)
+    assert await _document_reading(sync)
+    with structlog.testing.capture_logs() as logs:
+        sync.set_link(_link(apikey="fedcba9876543210"))
+        sent = await sync.flush_closed(_NOW + timedelta(hours=1))
+    assert sent == 0 and sync._client.publish.await_count == 0
+    assert _APIKEY not in _json.dumps(logs, default=str)
+    _stop_flusher(sync)
+
+
+async def test_set_link_with_the_same_apikey_keeps_open_windows(sync, engine, monkeypatch):
+    monkeypatch.setattr(cs.settings, "digital_twin_enabled", False)
+    sync.set_link(_link())
+    _apply(engine)
+    assert await _document_reading(sync)
+    sync.set_link(_link(mqtt_password="other"))
+    assert await sync.flush_closed(_NOW + timedelta(hours=1)) == 1
+    assert sync._client.publish.call_args.args[0] == _DOC_TOPIC
+    _stop_flusher(sync)
 
 
 class _Recorder:

@@ -85,10 +85,19 @@ class CloudSync:
         Takes effect for readings from now on and for the next (re)connection; it does
         not reconnect by itself.
         """
+        old = self._link
+        key_gone = old is not None and (link is None or link.apikey != old.apikey)
+        if key_gone and self._window is not None and self._external_by_topic:
+            # Windows still open on the old document topics must not outlive their link: they
+            # would be logged with the apikey or sent to the wrong broker. gateway.yaml windows
+            # are other topics and stay. Only the count is logged.
+            dropped = self._window.discard_topics(self._external_by_topic)
+            if dropped:
+                self._log.info("Open platform windows dropped", count=dropped)
         self._link = link
         self._link_loaded = True
-        if link is None:
-            # Back to gateway.yaml: its log lines name topics again, as before the link.
+        if link is None or (old is not None and link.apikey != old.apikey):
+            # Back to gateway.yaml (or a new key): its log lines name topics again, as before the link.
             self._external_by_topic.clear()
 
     @property

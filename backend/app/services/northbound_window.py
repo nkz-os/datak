@@ -137,6 +137,14 @@ class WindowAggregator:
             self._closed_until[topic] = max(self._closed_until.get(topic, -math.inf), end)
         return out
 
+    def discard_topics(self, topics: Iterable[str]) -> int:
+        """Drop the open windows of these topics. Returns how many were dropped."""
+        wanted = frozenset(topics)
+        doomed = [k for k in self._open if k[0] in wanted]
+        for k in doomed:
+            del self._open[k]
+        return len(doomed)
+
     def discard_open(self) -> int:
         """Drop the windows still open (shutdown). Returns how many were dropped."""
         dropped = len(self._open)

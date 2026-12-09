@@ -268,3 +268,17 @@ def test_settings_read_window_options_from_yaml(tmp_path):
     assert s.digital_twin_publish_interval_s == 60
     assert s.digital_twin_last_value_attributes == ["precipitationAccumulated"]
     assert Settings().digital_twin_publish_interval_s == 0  # off unless configured
+
+
+def test_discard_topics_drops_only_the_named_topics():
+    from datetime import UTC, datetime
+
+    agg = WindowAggregator(60)
+    ts = datetime(2026, 1, 1, 0, 0, 10, tzinfo=UTC)
+    agg.add("/a/x/attrs", "t", 1.0, ts)
+    agg.add("/a/y/attrs", "t", 2.0, ts)
+    agg.add("/b/z/attrs", "t", 3.0, ts)
+    assert agg.discard_topics({"/a/x/attrs", "/a/y/attrs", "/none"}) == 2
+    closed = agg.pop_closed(datetime(2026, 1, 1, 0, 5, tzinfo=UTC))
+    assert [w.topic for w in closed] == ["/b/z/attrs"]
+    assert agg.discard_topics(set()) == 0
