@@ -138,3 +138,200 @@ async def test_payload_carries_timeinstant_when_enabled(sync, monkeypatch):
         )
         body = json.loads(sync._client.publish.call_args.args[1])
         assert body["TimeInstant"] == "2026-01-01T00:00:00Z"
+
+
+# --- platform link: paired logger and applied routing document ----------------
+
+import json as _json
+from pathlib import Path
+
+from app.config import Settings
+from app.core.platform_wire import canonical_hash
+from app.services import platform_routing as pr
+from app.services.link_store import LinkState, LinkStore
+
+_G = _json.loads((Path(__file__).parents[1] / "data" / "platform_link_golden.json").read_text())
+_APIKEY = _G["topic"]["apikey"]
+_TEMP = _G["declaration"]["sensors"][0]["outputs"][0]["outputUid"]
+_SENSOR_A = _G["declaration"]["sensors"][0]["sensorUid"]
+_HUM = _G["declaration"]["sensors"][0]["outputs"][1]["outputUid"]
+_SENSOR_B = _G["declaration"]["sensors"][1]["sensorUid"]
+_METER = _G["declaration"]["sensors"][1]["outputs"][0]["outputUid"]
+_KNOWN = {_SENSOR_A: {_TEMP, _HUM}, _SENSOR_B: {_METER}}
+_NOW = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+
+
+def _link(**over):
+    data = {
+        "platform_url": "https://platform.example",
+        "datalogger_id": "dev-a",
+        "credential": "nkz_dl_SECRETSECRET",
+        "apikey": _APIKEY,
+        "mqtt_host": "mqtt.platform.example",
+        "mqtt_port": 8883,
+        "mqtt_username": "tenant-a",
+        "mqtt_password": "pw-SECRET",
+        "paired_at": _NOW,
+    }
+    data.update(over)
+    return LinkState(**data)
+
+
+@pytest.fixture
+def engine(tmp_path):
+    e = pr.RoutingEngine(LinkStore(tmp_path), _APIKEY)
+    e.load()
+    pr.set_engine(e)
+    yield e
+    pr.set_engine(None)
+
+
+def _apply(engine, doc=None, known=None):
+    doc = doc or _json.loads(_json.dumps(_G["routing"]))
+    assert engine.consider(doc, canonical_hash(doc), known or _KNOWN, {}, 0) is None
+
+
+class _FakeClient:
+    instances: list = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.publish = AsyncMock()
+        _FakeClient.instances.append(self)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+
+async def test_paired_without_document_publishes_exactly_as_gateway_yaml(sync, monkeypatch, engine):
+    monkeypatch.setattr(cs.settings, "digital_twin_enabled", False)  # the link enables it
+    sync.set_link(_link())
+    assert not engine.has_document
+    assert await _send(sync, twin="dev-a", attribute="airTemperature") is True
+    topic, payload = sync._client.publish.call_args.args
+    assert topic == TOPIC_A  # gateway.yaml topic, not one built from the apikey
+    assert payload == '{"temp": 21.5, "TimeInstant": "2026-01-01T00:00:00Z"}'  # link: timestamp on
+
+
+async def test_unpaired_ignores_an_engine_without_document(sync, engine):
+    assert await _send(sync, twin="dev-a") is True
+    assert sync._client.publish.call_args.args == (TOPIC_A, '{"temp": 21.5}')
+
+
+async def test_with_document_routes_by_output_uid_and_builds_topic_from_apikey(sync, engine):
+    sync.set_link(_link())
+    _apply(engine)
+    # no entity, no attribute match in gateway.yaml: only the uid decides
+    ok = await sync.send_reading(
+        sensor_id=1, sensor_name="whatever", value=3.0, timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        entity_id=None, attribute=None, output_uid=_METER,
+    )
+    assert ok is True
+    topic, payload = sync._client.publish.call_args.args
+    assert topic == f"/{_APIKEY}/dev-b/attrs"
+    assert _json.loads(payload) == {"waterConsumption": 3.0, "TimeInstant": "2026-01-01T00:00:00Z"}
+
+
+async def test_unrouted_output_is_dropped_and_logged_once(sync, engine):
+    sync.set_link(_link())
+    _apply(engine)
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(3):
+            ok = await sync.send_reading(
+                sensor_id=1, sensor_name="Air temp", value=1.0, timestamp=_NOW,
+                entity_id="dev-a", attribute="airTemperature", output_uid="not-in-document",
+            )
+            assert ok is False
+        assert await sync.send_reading(
+            sensor_id=1, sensor_name="Air temp", value=1.0, timestamp=_NOW,
+            entity_id="dev-a", attribute="airTemperature", output_uid=None,
+        ) is False
+    sync._client.publish.assert_not_called()
+    skipped = [e for e in logs if e["event"] == "Reading skipped: output not in routing document"]
+    assert len(skipped) == 2  # one per cause (the unknown uid; the missing uid)
+
+
+async def test_apply_keeps_open_window_of_unchanged_output(sync, engine):
+    sync.set_link(_link())
+    _apply(engine)
+    ts = datetime(2026, 1, 1, 0, 0, 10, tzinfo=UTC)
+    assert await sync.send_reading(
+        sensor_id=1, sensor_name="probe-a", value=20.0, timestamp=ts,
+        entity_id=None, attribute=None, output_uid=_TEMP,
+    )
+    new_sensor, new_output = "00000000-0000-4000-8000-0000000000b1", "00000000-0000-4000-8000-0000000000b2"
+    doc = _json.loads(_json.dumps(_G["routing"]))
+    doc["version"] = 8
+    doc["devices"][1]["outputs"].append(
+        {"key": "extra", "outputUid": new_output, "sensorUid": new_sensor, "statistics": {}}
+    )
+    _apply(engine, doc, known={**_KNOWN, new_sensor: {new_output}})
+    assert engine.route_for(new_output) is not None
+    sent = await sync.flush_closed(datetime(2026, 1, 1, 0, 2, 0, tzinfo=UTC))
+    assert sent == 1
+    topic, payload = sync._client.publish.call_args.args
+    assert topic == f"/{_APIKEY}/dev-a/attrs"
+    assert _json.loads(payload) == {"t": 20.0, "tMax": 20.0, "TimeInstant": "2026-01-01T00:01:00Z"}
+    sync._window.discard_open()
+    if sync._flush_task:
+        sync._flush_task.cancel()
+
+
+async def test_paired_mqtt_uses_tls_on_any_port(monkeypatch):
+    _FakeClient.instances = []
+    monkeypatch.setattr(cs.aiomqtt, "Client", _FakeClient)
+    monkeypatch.setattr(cs.settings, "digital_twin_enabled", False)
+    s = cs.CloudSync()
+    s.set_link(_link(mqtt_port=1883))
+    await s.start()
+    kwargs = _FakeClient.instances[0].kwargs
+    assert kwargs["tls_context"] is not None
+    assert (kwargs["hostname"], kwargs["port"], kwargs["username"]) == ("mqtt.platform.example", 1883, "tenant-a")
+    assert s._connected
+    await s.stop()
+
+
+async def test_unpaired_start_is_unchanged_for_a_plain_port(monkeypatch):
+    _FakeClient.instances = []
+    monkeypatch.setattr(cs.aiomqtt, "Client", _FakeClient)
+    monkeypatch.setattr(cs.settings, "digital_twin_enabled", True)
+    monkeypatch.setattr(cs.settings, "digital_twin_host", "broker.example")
+    monkeypatch.setattr(cs.settings, "digital_twin_port", 1883)
+    monkeypatch.setattr(cs.settings, "digital_twin_username", "u")
+    monkeypatch.setattr(cs.settings, "digital_twin_password", "p")
+    monkeypatch.setattr(cs.settings, "data_dir", Path("/nonexistent-dir-for-test"))
+    s = cs.CloudSync()
+    await s.start()
+    kwargs = _FakeClient.instances[0].kwargs
+    assert kwargs["tls_context"] is None and kwargs["hostname"] == "broker.example"
+    assert (kwargs["username"], kwargs["password"]) == ("u", "p")
+    await s.stop()
+
+
+async def test_fresh_logger_pairs_applies_and_publishes_dated(monkeypatch, tmp_path):
+    _FakeClient.instances = []
+    monkeypatch.setattr(cs.aiomqtt, "Client", _FakeClient)
+    monkeypatch.setattr(cs, "settings", Settings(data_dir=tmp_path))  # no digital_twin section
+    LinkStore(tmp_path).save_link(_link())
+    e = pr.RoutingEngine(LinkStore(tmp_path), _APIKEY)
+    e.load()
+    pr.set_engine(e)
+    s = cs.CloudSync()
+    try:
+        await s.start()
+        assert s._connected
+        _apply(e)
+        assert await s.send_reading(
+            sensor_id=1, sensor_name="probe-a", value=18.0, timestamp=datetime(2026, 1, 1, 0, 0, 5, tzinfo=UTC),
+            output_uid=_TEMP,
+        )
+        assert await s.flush_closed(datetime(2026, 1, 1, 0, 2, 0, tzinfo=UTC)) == 1
+        topic, payload = _FakeClient.instances[0].publish.call_args.args
+        assert topic == f"/{_APIKEY}/dev-a/attrs"
+        assert _json.loads(payload)["TimeInstant"] == "2026-01-01T00:01:00Z"
+    finally:
+        pr.set_engine(None)
+        await s.close()
