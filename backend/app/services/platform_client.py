@@ -14,7 +14,9 @@ caller decides when to try again. Safety properties:
 
 from __future__ import annotations
 
+import asyncio
 import json
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -23,6 +25,11 @@ import httpx
 API_PATH = "/api/datalogger-link/v1"
 CREDENTIAL_HEADER = "X-Datalogger-Credential"
 TIMEOUT_SECONDS = 15.0
+# One call, from sending to the last byte read; the per-phase timeout above restarts
+# with every chunk, so it cannot bound a slow trickle.
+DEADLINE_SECONDS = 30.0
+# An answer is a short JSON document; the largest legitimate one is far below this.
+MAX_RESPONSE_BYTES = 2_097_152
 _MAX_TEXT = 64
 _URL_ERROR = "The platform address must start with https://"
 
@@ -61,10 +68,21 @@ def _short(value: object) -> str | None:
     return None
 
 
-def _json_object(response: httpx.Response) -> dict[str, Any] | None:
+@dataclass(frozen=True)
+class _Reply:
+    status: int
+    body: bytes
+    too_large: bool = False
+
+    @property
+    def is_success(self) -> bool:
+        return 200 <= self.status < 300
+
+
+def _json_object(reply: _Reply) -> dict[str, Any] | None:
     try:
-        body = response.json()
-    except ValueError:
+        body = json.loads(reply.body)
+    except ValueError:  # includes UnicodeDecodeError
         return None
     return body if isinstance(body, dict) else None
 
@@ -105,6 +123,32 @@ class PlatformClient:
             raise PlatformError(None, "no_credential", None)
         return {CREDENTIAL_HEADER: self._credential, "Content-Type": "application/json"}
 
+    async def _fetch(
+        self,
+        method: str,
+        name: str,
+        *,
+        headers: dict[str, str],
+        content: bytes | None,
+        params: dict[str, str] | None,
+    ) -> _Reply:
+        """Send and read the answer as a stream, stopping at the size cap."""
+        async with self._client.stream(
+            method, self._url(name), headers=headers, content=content, params=params
+        ) as response:
+            declared = response.headers.get("content-length", "")
+            if declared.isdigit() and int(declared) > MAX_RESPONSE_BYTES:
+                return _Reply(response.status_code, b"", too_large=True)
+            chunks: list[bytes] = []
+            size = 0
+            async for chunk in response.aiter_bytes():
+                size += len(chunk)
+                if size > MAX_RESPONSE_BYTES:
+                    # The rest is never read or buffered.
+                    return _Reply(response.status_code, b"", too_large=True)
+                chunks.append(chunk)
+            return _Reply(response.status_code, b"".join(chunks))
+
     async def _send(
         self,
         method: str,
@@ -113,28 +157,31 @@ class PlatformClient:
         headers: dict[str, str],
         content: bytes | None = None,
         params: dict[str, str] | None = None,
-    ) -> httpx.Response:
+    ) -> _Reply:
         try:
-            response = await self._client.request(
-                method, self._url(name), headers=headers, content=content, params=params
-            )
+            async with asyncio.timeout(DEADLINE_SECONDS):
+                reply = await self._fetch(
+                    method, name, headers=headers, content=content, params=params
+                )
         except Exception:  # CancelledError is a BaseException and passes through
-            # Any failure while sending or reading, dropped on purpose: the
-            # original message may carry request detail.
+            # Any failure while sending or reading (the deadline included), dropped on
+            # purpose: the original message may carry request detail.
             raise PlatformError(None, "unreachable", None) from None
-        if not response.is_success:
-            body = _json_object(response)
+        if reply.too_large:
+            raise PlatformError(reply.status, "unexpected_response", None)
+        if not reply.is_success:
+            body = _json_object(reply)
             error = _short(body.get("error")) if body is not None else None
             if body is None or error is None:
-                raise PlatformError(response.status_code, "unexpected_response", None)
-            raise PlatformError(response.status_code, error, _short(body.get("reason")))
-        return response
+                raise PlatformError(reply.status, "unexpected_response", None)
+            raise PlatformError(reply.status, error, _short(body.get("reason")))
+        return reply
 
     @staticmethod
-    def _ok_object(response: httpx.Response) -> dict[str, Any]:
-        body = _json_object(response)
+    def _ok_object(reply: _Reply) -> dict[str, Any]:
+        body = _json_object(reply)
         if body is None:
-            raise PlatformError(response.status_code, "unexpected_response", None)
+            raise PlatformError(reply.status, "unexpected_response", None)
         return body
 
     async def pair(
@@ -166,7 +213,7 @@ class PlatformClient:
         )
         digest = self._ok_object(response).get("hash")
         if not isinstance(digest, str) or not digest:
-            raise PlatformError(response.status_code, "unexpected_response", None)
+            raise PlatformError(response.status, "unexpected_response", None)
         return digest
 
     async def get_routing(

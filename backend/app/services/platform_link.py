@@ -48,6 +48,9 @@ logger = structlog.get_logger()
 settings = get_settings()
 
 POLL_INTERVAL_S = 30
+# The network part of one tick. Pair and unpair wait on the same lock, so this is also
+# the longest they wait behind a slow platform.
+TICK_DEADLINE_S = 60.0
 DECLARATION_BACKOFF_S = (30, 60, 120, 300, 900)
 
 ALARM_INSTALL_ID = "install_id_invalid"
@@ -366,7 +369,13 @@ class PlatformLink:
 
         client = self.client_factory(link.platform_url, link.credential)
         try:
-            await self._exchange(client, declaration, declaration_hash, known, legacy, unmatched, sensors)
+            try:
+                async with asyncio.timeout(TICK_DEADLINE_S):
+                    await self._exchange(
+                        client, declaration, declaration_hash, known, legacy, unmatched, sensors
+                    )
+            except TimeoutError:
+                raise PlatformError(None, "unreachable", None) from None
         finally:
             await client.aclose()
 

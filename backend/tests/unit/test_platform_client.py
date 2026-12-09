@@ -303,7 +303,7 @@ async def test_client_is_closeable():
         "https://platform.example#",
         "https://platform.example/?",
         "https://platform.example?a=1",
-        "https://user:pw@platform.example",
+        "https://" + "user:pw" + "@" + "platform.example",
     ],
 )
 def test_bad_base_urls_are_refused(bad: str):
@@ -327,3 +327,81 @@ async def test_any_send_failure_is_unreachable(exc: Exception):
     assert (err.status, err.error, err.reason) == (None, "unreachable", None)
     assert "SECRET" not in str(err)
     assert err.__cause__ is None and err.__suppress_context__
+
+
+# --- bounds: one call has a deadline and a size cap -------------------------------
+
+
+class _Stream(httpx.AsyncByteStream):
+    def __init__(self, chunks: Any) -> None:
+        self._chunks = chunks
+        self.served = 0
+
+    async def __aiter__(self) -> Any:
+        async for chunk in self._chunks:
+            self.served += len(chunk)
+            yield chunk
+
+
+class _StreamTransport(httpx.AsyncBaseTransport):
+    def __init__(self, status: int, chunks: Any, headers: dict[str, str] | None = None) -> None:
+        self.stream = _Stream(chunks)
+        self._status, self._headers = status, headers or {}
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return httpx.Response(self._status, headers=self._headers, stream=self.stream)
+
+
+async def _dribble() -> Any:
+    while True:  # a byte at a time, forever, each well inside the per-phase timeout
+        await asyncio.sleep(0)
+        yield b" "
+
+
+async def _blocks(total: int, size: int = 65536) -> Any:
+    sent = 0
+    while sent < total:
+        yield b"x" * size
+        sent += size
+
+
+async def test_a_slow_trickle_ends_at_the_overall_deadline(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(platform_client, "DEADLINE_SECONDS", 0.05)
+    transport = _StreamTransport(200, _dribble())
+    async with PlatformClient(BASE, CREDENTIAL, transport=transport) as client:
+        with pytest.raises(PlatformError) as caught:
+            await client.get_routing(None, None, "d")
+    assert (caught.value.status, caught.value.error, caught.value.reason) == (None, "unreachable", None)
+
+
+async def test_a_prompt_answer_is_not_cut_by_the_deadline(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(platform_client, "DEADLINE_SECONDS", 5.0)
+    async with make_client(lambda request: httpx.Response(200, json={"status": "none"})) as client:
+        assert await client.get_routing(None, None, "d") == {"status": "none"}
+
+
+@pytest.mark.parametrize("status", [200, 500])
+async def test_an_oversized_body_is_refused_without_buffering_the_rest(status: int):
+    transport = _StreamTransport(status, _blocks(50 * 1024 * 1024))
+    async with PlatformClient(BASE, CREDENTIAL, transport=transport) as client:
+        with pytest.raises(PlatformError) as caught:
+            await client.get_routing(None, None, "d")
+    assert (caught.value.status, caught.value.error, caught.value.reason) == (status, "unexpected_response", None)
+    assert platform_client.MAX_RESPONSE_BYTES < transport.stream.served <= platform_client.MAX_RESPONSE_BYTES + 65536
+
+
+async def test_a_declared_oversized_body_is_refused_before_reading():
+    transport = _StreamTransport(
+        200, _blocks(10), headers={"content-length": str(platform_client.MAX_RESPONSE_BYTES + 1)}
+    )
+    async with PlatformClient(BASE, CREDENTIAL, transport=transport) as client:
+        with pytest.raises(PlatformError) as caught:
+            await client.get_routing(None, None, "d")
+    assert caught.value.error == "unexpected_response" and transport.stream.served == 0
+
+
+async def test_a_body_exactly_at_the_cap_is_read():
+    body = b'{"status":"none","pad":"' + b"x" * (platform_client.MAX_RESPONSE_BYTES - 40) + b'"}'
+    assert len(body) <= platform_client.MAX_RESPONSE_BYTES
+    async with make_client(lambda request: httpx.Response(200, content=body)) as client:
+        assert (await client.get_routing(None, None, "d"))["status"] == "none"

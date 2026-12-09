@@ -109,6 +109,9 @@ class FakeSync:
         self.retries += 1
 
 
+HANG = object()  # a routing answer that never arrives
+
+
 class World:
     """The platform as the fake client sees it."""
 
@@ -148,6 +151,8 @@ class FakeClient:
     async def get_routing(self, version: int | None, doc_hash: str | None, declaration_hash: str) -> dict[str, Any]:
         self.w.calls.append(("get", (version, doc_hash, declaration_hash)))
         item = self.w.routing[0] if len(self.w.routing) == 1 else self.w.routing.pop(0)
+        if item is HANG:
+            await asyncio.Event().wait()
         if isinstance(item, Exception):
             raise item
         return copy.deepcopy(item)
@@ -699,6 +704,35 @@ async def test_platform_unreachable_never_stops_publishing(env):
         await env.link.tick()
     assert env.link.status()["last_error"] == "internal_error"
     assert CREDENTIAL not in json.dumps(logs, default=str)
+
+
+async def test_a_slow_tick_ends_at_its_deadline_and_releases_the_lock(env, monkeypatch):
+    await _pair(env)
+    monkeypatch.setattr(pl, "TICK_DEADLINE_S", 0.05)
+    env.world.routing = [HANG]
+    await asyncio.wait_for(env.link.tick(), timeout=5)
+    assert env.link.status()["last_error"] == "unreachable"
+    assert env.link.status()["last_poll_at"] is None
+    assert not env.link._lock.locked()
+
+
+async def test_unpair_issued_during_a_slow_tick_waits_only_for_the_deadline(env, monkeypatch):
+    await _pair(env)
+    monkeypatch.setattr(pl, "TICK_DEADLINE_S", 0.05)
+    env.world.routing = [HANG]
+    tick = asyncio.create_task(env.link.tick())
+    while not any(call == "get" for call, _ in env.world.calls):
+        await asyncio.sleep(0)  # the tick is inside its routing call
+    await asyncio.wait_for(env.link.unpair(), timeout=5)
+    await tick
+    assert not env.link.status()["paired"] and env.store.load_link() is None
+
+
+async def test_a_tick_that_is_fast_enough_is_not_cut(env, monkeypatch):
+    await _pair(env)
+    monkeypatch.setattr(pl, "TICK_DEADLINE_S", 5.0)
+    await env.link.tick()
+    assert env.link.status()["last_error"] is None and env.link.status()["last_poll_at"] is not None
 
 
 async def test_network_text_is_logged_with_repr(env):
