@@ -194,12 +194,13 @@ class CloudSync:
                     output_uid=output_uid,
                 )
                 return False
-            route: Route | None = Route(
+            doc_route = Route(
                 publication.topic, publication.key, dict(publication.statistics),
                 publication.window_s, publication.external_id,
             )
-            if route.external_id:
-                self._external_by_topic[route.topic] = route.external_id
+            if doc_route.external_id:
+                self._external_by_topic[doc_route.topic] = doc_route.external_id
+            route: Route | None = doc_route
         else:
             route = self._resolve_route(sensor_name, entity_id, final_attr)
         if route is None:
