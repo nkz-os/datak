@@ -55,3 +55,24 @@ def test_install_id_file_appearing_during_creation_wins(tmp_path: Path, monkeypa
     assert get_install_id(tmp_path) == other
     assert (tmp_path / "install_id").read_text().strip() == other
     assert [p.name for p in tmp_path.iterdir()] == ["install_id"]  # temporary file removed
+
+
+def test_install_id_non_utf8_file_raises_runtime_error(tmp_path: Path) -> None:
+    path = tmp_path / "install_id"
+    path.write_bytes(b"\xff\xfe\x80garbage")
+    with pytest.raises(RuntimeError) as info:
+        get_install_id(tmp_path)
+    assert "garbage" not in str(info.value)
+    assert path.read_bytes() == b"\xff\xfe\x80garbage"
+
+
+def test_install_id_unreadable_file_raises_runtime_error(tmp_path: Path) -> None:
+    path = tmp_path / "install_id"
+    path.write_text("00000000-0000-4000-8000-000000000001\n")
+    path.chmod(0o000)
+    try:
+        with pytest.raises(RuntimeError):
+            get_install_id(tmp_path)
+    finally:
+        path.chmod(0o600)
+    assert path.read_text() == "00000000-0000-4000-8000-000000000001\n"

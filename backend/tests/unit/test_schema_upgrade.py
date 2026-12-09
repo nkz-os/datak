@@ -388,15 +388,16 @@ async def test_reused_name_after_rename_gets_fresh_identifiers(tmp_path: Path, w
         await engine.dispose()
 
 
+@pytest.mark.parametrize("content", [b"garbage", b"\xff\xfe\x80garbage"])
 async def test_corrupt_install_id_degrades_boot_instead_of_stopping(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, content: bytes
 ) -> None:
     from app.db import session as session_module
 
     engine = await _make_old_uid_db(tmp_path / "boot.db")
     (tmp_path / "data").mkdir()
     id_file = tmp_path / "data" / "install_id"
-    id_file.write_text("garbage")
+    id_file.write_bytes(content)
     monkeypatch.setattr(session_module, "engine", engine)
     monkeypatch.setattr(session_module.settings, "data_dir", tmp_path / "data")
     from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -412,8 +413,15 @@ async def test_corrupt_install_id_degrades_boot_instead_of_stopping(
             cols = {r[1] for r in (await conn.execute(text("PRAGMA table_info(sensors)"))).all()}
         assert {"sensor_uid", "value_output_uid"} <= cols
         assert all(v is None for v in (await _uids(engine)).values())
-        assert id_file.read_text() == "garbage"
+        assert id_file.read_bytes() == content
         errors = [r for r in caplog.records if r.levelname == "ERROR"]
         assert len(errors) == 1 and str(id_file) in caplog.text and "garbage" not in caplog.text
     finally:
         await engine.dispose()
+
+
+def test_driver_config_carries_output_uid() -> None:
+    from app.models.sensor import SensorRegister
+
+    reg = SensorRegister(id=1, sensor_id=1, name="temp", address=1, output_uid="uid-1")
+    assert reg.to_driver_config()["output_uid"] == "uid-1"

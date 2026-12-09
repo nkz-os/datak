@@ -42,7 +42,14 @@ def get_install_id(data_dir: Path) -> str:
 
 
 def _parse(path: Path) -> str:
-    raw = path.read_text(encoding="utf-8").strip()
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        # Type only: never put file content in the message.
+        raise RuntimeError(
+            f"Install id file {path} cannot be read ({type(exc).__name__}); "
+            "restore it from a backup, it is never regenerated automatically"
+        ) from exc
     try:
         value = uuid.UUID(raw)
     except ValueError as exc:
