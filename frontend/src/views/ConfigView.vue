@@ -68,12 +68,14 @@ const PAIR_ERROR_TEXT: Record<string, string> = {
   pairing_failed: 'The platform did not accept the pairing code. Check the code and try again; each code works once.',
   mqtt_username_mismatch: 'The platform and this logger disagree on the messaging account. Ask the platform administrator for a new code.',
   unreachable: 'Cannot reach the platform. Check the address and the network.',
+  install_id_invalid: 'The identity of this installation cannot be read. Pairing is disabled until it is repaired.',
+  storage_failed: 'This logger could not save the pairing. Check the disk space and the permissions of its data folder, then try again.',
 }
 
 const ALARM_TEXT: Record<string, string> = {
   install_id_invalid: 'The identity of this installation cannot be read. Pairing is disabled until it is repaired.',
   link_unreadable: 'The stored link with the platform cannot be read.',
-  applied_document_lost: 'The routing received from the platform cannot be read; publishing continues as before pairing.',
+  applied_document_lost: 'The stored routing was lost; outputs configured only on the platform have stopped until the platform sends it again.',
 }
 
 const REJECTION_TEXT: Record<string, string> = {
@@ -81,22 +83,60 @@ const REJECTION_TEXT: Record<string, string> = {
   malformed: 'The platform routing document is not valid.',
   duplicate_output: 'The platform routing lists the same output twice.',
   unknown_id: 'The platform routing names outputs this logger does not have.',
+  bad_external_id: 'The platform routing uses a device name that is not allowed.',
+  cutover_mismatch: 'The first platform routing differs from what gateway.yaml publishes today, so it was not applied.',
 }
 
 const PROBLEM_TEXT: Record<string, string> = {
   omitted: 'left out',
   duplicate: 'listed twice',
   unmatched: 'not matched to a platform device',
+  unknown: 'not known to this logger',
+  bad_external_id: 'device name not allowed',
+  topic: 'topic differs from gateway.yaml',
+  key: 'key differs from gateway.yaml',
+  statistics: 'statistics differ from gateway.yaml',
+  window: 'window differs from gateway.yaml',
+  hash_mismatch: 'content does not match its fingerprint',
+  apikey_unusable: 'the stored platform key cannot form a topic',
+  storage_failed: 'could not be saved on this logger; it will be tried again',
+  window_out_of_range: 'window must be between 60 and 86400 seconds',
+  unknown_statistic: 'unknown statistic name',
+  duplicate_key: 'two outputs publish the same key',
+}
+
+// Under a "not valid" rejection the same words name a malformed field, not a difference.
+const MALFORMED_PROBLEM_TEXT: Record<string, string> = {
+  'document is not an object': 'the document is not an object',
+  schema: 'unexpected schema',
+  version: 'version is missing or not valid',
+  devices: 'devices are missing or not valid',
+  removed: 'removed list is not valid',
+  externalId: 'device name is missing or not valid',
+  windowSeconds: 'window is not a whole number',
+  outputs: 'outputs are missing or not valid',
+  sensorUid: 'sensor id is missing or not valid',
+  outputUid: 'output id is missing or not valid',
+  key: 'key is missing or not valid',
+  statistics: 'statistics are not valid',
 }
 
 const DECLARATION_ERROR_TEXT: Record<string, string> = {
-  invalid: 'The sensor declaration could not be built.',
+  too_large: 'The sensor declaration is too large to send.',
+  too_many_sensors: 'This logger has more sensors than the platform accepts.',
+  too_many_outputs: 'A sensor has more outputs than the platform accepts.',
+  invalid: 'The platform rejected the declaration.',
+  hash_disagreement: 'The platform computed a different fingerprint for the declaration; it will be sent again.',
 }
 
 const LAST_ERROR_TEXT: Record<string, string> = {
+  unreachable: 'Cannot reach the platform.',
+  unauthorized: 'The platform did not accept the credential of this logger.',
+  unexpected_response: 'The platform sent an unexpected answer.',
   internal_error: 'Internal error while contacting the platform.',
   declaration_unavailable: 'The sensor declaration is not available.',
-  unexpected_response: 'The platform sent an unexpected answer.',
+  storage_failed: 'This logger could not save a file; it will try again.',
+  no_credential: 'This logger has no credential for the platform.',
 }
 
 // Known values get a fixed sentence; anything else is shown as plain text.
@@ -105,11 +145,27 @@ function known(map: Record<string, string>, value: string | null | undefined): s
   return map[value] ?? value
 }
 
+// The MQTT state comes with the status; typed here so the shared store type stays as it is.
+type LinkStatusWithMqtt = PlatformLinkStatus & { mqtt?: { connected: boolean } }
+
+function problemText(reason: string, problem: string | undefined): string {
+  if (reason === 'malformed' && problem && MALFORMED_PROBLEM_TEXT[problem]) {
+    return MALFORMED_PROBLEM_TEXT[problem]
+  }
+  return known(PROBLEM_TEXT, problem)
+}
+
 const isAdmin = computed(() => authStore.isAdmin)
 const installIdAlarm = computed(() => linkStatus.value?.routing.alarm === INSTALL_ID_ALARM)
 const canPair = computed(
   () => !pairing.value && !installIdAlarm.value && pairUrl.value.trim() !== '' && pairCode.value !== ''
 )
+
+const mqttText = computed(() => {
+  const m = (linkStatus.value as LinkStatusWithMqtt | null)?.mqtt
+  if (!m) return ''
+  return m.connected ? 'Connected' : 'Not connected, trying again'
+})
 
 const modeText = computed(() =>
   linkStatus.value?.routing.mode === 'platform'
@@ -120,6 +176,7 @@ const modeText = computed(() =>
 const declarationText = computed(() => {
   const d = linkStatus.value?.declaration
   if (!d) return ''
+  if (d.error === 'hash_disagreement') return 'Not confirmed by the platform'
   if (d.error) return 'Rejected'
   if (d.accepted) return 'Accepted by the platform'
   if (d.hash) return 'Sent, waiting for the platform'
@@ -170,13 +227,7 @@ async function pairWithPlatform() {
 }
 
 async function unpairFromPlatform() {
-  const stopping = (linkStatus.value?.sensors ?? [])
-    .filter(s => s.published_outputs > 0)
-    .map(s => s.name)
-  const list = stopping.length > 0
-    ? `\n\nSensors placed through the platform will stop publishing. Sensors published by gateway.yaml keep publishing. Published now: ${stopping.join(', ')}.`
-    : '\n\nNo sensor is published to the platform now.'
-  if (!confirm('Unpair this logger from the platform?' + list)) return
+  if (!confirm('Unpair this logger from the platform?\n\nAfter unpairing, this logger publishes only what its gateway.yaml configures.')) return
   unpairing.value = true
   try {
     await api.delete('/api/platform-link')
@@ -355,6 +406,10 @@ async function exportConfig() {
               {{ known(LAST_ERROR_TEXT, linkStatus.last_error) }}
             </small>
           </div>
+          <div v-if="mqttText" class="form-group">
+            <label>Messaging connection</label>
+            <div>{{ mqttText }}</div>
+          </div>
           <div class="form-group">
             <label>Mode</label>
             <div>{{ modeText }}</div>
@@ -372,7 +427,7 @@ async function exportConfig() {
             <ul v-if="linkStatus.routing.last_rejection.details.length > 0" style="margin: 0.5rem 0 0 1.25rem;">
               <li v-for="(d, i) in linkStatus.routing.last_rejection.details" :key="i">
                 <strong v-if="d.name || d.outputUid">{{ d.name || d.outputUid }}</strong>
-                <span v-if="d.problem"> ({{ known(PROBLEM_TEXT, d.problem) }})</span>
+                <span v-if="d.problem"> ({{ problemText(linkStatus.routing.last_rejection.reason, d.problem) }})</span>
                 <small v-if="d.hint === 'set_twin_attribute'" class="help-text">
                   Set the Digital Twin attribute of this output on the logger so the platform can match it.
                 </small>
