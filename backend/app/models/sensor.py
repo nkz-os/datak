@@ -48,6 +48,11 @@ class Sensor(Base, TimestampMixin, SoftDeleteMixin):
         nullable=False,
         index=True,
     )
+    # Stable identifiers for the platform link (see app/core/platform_wire.py).
+    # sensor_uid names the sensor; value_output_uid names the single value it
+    # publishes when it has no registers. Both survive a rename.
+    sensor_uid: Mapped[str | None] = mapped_column(String(36), unique=True, index=True, default=None)
+    value_output_uid: Mapped[str | None] = mapped_column(String(36), default=None)
     description: Mapped[str | None] = mapped_column(String(500))
     protocol: Mapped[str] = mapped_column(
         String(20),
@@ -143,6 +148,8 @@ class SensorRegister(Base, TimestampMixin):
         index=True,
     )
     name: Mapped[str] = mapped_column(String(100), nullable=False)
+    # Stable identifier of this register as an output (survives a rename).
+    output_uid: Mapped[str | None] = mapped_column(String(36), index=True, default=None)
     address: Mapped[int] = mapped_column(Integer, nullable=False)
     count: Mapped[int] = mapped_column(Integer, default=1)
     register_type: Mapped[str] = mapped_column(String(20), default="holding")
@@ -174,6 +181,7 @@ class SensorRegister(Base, TimestampMixin):
         return {
             "id": self.id,
             "name": self.name,
+            "output_uid": self.output_uid,
             "address": self.address,
             "count": self.count,
             "register_type": self.register_type,

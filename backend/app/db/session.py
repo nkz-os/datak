@@ -10,7 +10,12 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.config import get_settings
-from app.db.schema_upgrade import add_missing_register_columns
+from app.core.install_id import get_install_id
+from app.db.schema_upgrade import (
+    add_missing_register_columns,
+    add_missing_uid_columns,
+    backfill_uids,
+)
 from app.models.base import Base
 
 settings = get_settings()
@@ -37,6 +42,10 @@ async def init_db() -> None:
         await conn.run_sync(Base.metadata.create_all)
         # create_all never alters an existing table: add newer columns (expand only).
         await conn.run_sync(add_missing_register_columns)
+        await conn.run_sync(add_missing_uid_columns)
+        # Raises on a damaged install id file: better no start than new identifiers.
+        install_id = get_install_id(settings.data_dir)
+        await conn.run_sync(lambda sync_conn: backfill_uids(sync_conn, install_id))
 
     # Seed default admin user if not exists
     async with async_session_factory() as session:

@@ -103,6 +103,7 @@ async def test_init_db_upgrades_an_old_database_and_orm_reads_it(
         await conn.execute(text(OLD_DDL))
         await conn.execute(text(INSERT))
     monkeypatch.setattr(session_module, "engine", engine)
+    monkeypatch.setattr(session_module.settings, "data_dir", tmp_path / "data")  # install id goes here
     monkeypatch.setattr(
         session_module, "async_session_factory",
         async_sessionmaker(engine, expire_on_commit=False, autoflush=False),
@@ -130,3 +131,222 @@ async def test_non_sqlite_url_logs_a_warning_and_skips(caplog: pytest.LogCapture
     assert add_missing_register_columns(conn) == []
     conn.execute.assert_not_called()
     assert "skipped" in caplog.text
+
+
+# ---------------------------------------------------------------- stable identifiers
+
+import json  # noqa: E402
+import shutil  # noqa: E402
+
+from app.db.schema_upgrade import add_missing_uid_columns, backfill_uids  # noqa: E402
+
+G = json.loads((Path(__file__).parents[1] / "data" / "platform_link_golden.json").read_text())
+INSTALL = G["installId"]
+UIDS = G["uids"]
+
+OLD_SENSORS_DDL = """
+CREATE TABLE sensors (
+    id INTEGER NOT NULL, name VARCHAR(100) NOT NULL, description VARCHAR(500),
+    protocol VARCHAR(20) NOT NULL, connection_params JSON NOT NULL, created_at DATETIME NOT NULL,
+    PRIMARY KEY (id)
+)
+"""
+
+
+async def _make_old_uid_db(path: Path) -> AsyncEngine:
+    """Old release: sensors without uid columns; probe-a has temp, hum, temp; meter-b none."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    async with engine.begin() as conn:
+        await conn.execute(text(OLD_SENSORS_DDL))
+        await conn.execute(text(OLD_DDL))
+        for sid, name in ((1, "probe-a"), (2, "meter-b")):
+            await conn.execute(
+                text("INSERT INTO sensors (id, name, protocol, connection_params, created_at) "
+                     "VALUES (:i, :n, 'VIRTUAL', '{}', '2026-01-01 00:00:00')"),
+                {"i": sid, "n": name},
+            )
+        for rid, name in ((1, "temp"), (2, "hum"), (3, "temp")):
+            await conn.execute(
+                text("INSERT INTO sensor_registers (id, sensor_id, name, address, count, register_type, "
+                     "data_formula, decimal_places, created_at) "
+                     "VALUES (:i, 1, :n, :i, 1, 'holding', 'val', 2, '2026-01-01 00:00:00')"),
+                {"i": rid, "n": name},
+            )
+    return engine
+
+
+@pytest.fixture
+async def uid_engine(tmp_path: Path) -> AsyncEngine:
+    engine = await _make_old_uid_db(tmp_path / "uid.db")
+    yield engine  # type: ignore[misc]
+    await engine.dispose()
+
+
+async def _upgrade(engine: AsyncEngine, install_id: str = INSTALL) -> int:
+    async with engine.begin() as conn:
+        await conn.run_sync(add_missing_uid_columns)
+        return await conn.run_sync(lambda c: backfill_uids(c, install_id))
+
+
+async def _uids(engine: AsyncEngine) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    async with engine.connect() as conn:
+        for name, uid, value_uid in (await conn.execute(text("SELECT name, sensor_uid, value_output_uid FROM sensors"))):
+            out[f"sensor:{name}"] = uid
+            out[f"value:{name}"] = value_uid
+        for rid, name, uid in (await conn.execute(text("SELECT id, name, output_uid FROM sensor_registers"))):
+            out[f"reg:{rid}:{name}"] = uid
+    return out
+
+
+async def test_old_database_gains_uid_columns_and_keeps_rows(uid_engine: AsyncEngine) -> None:
+    async with uid_engine.connect() as conn:
+        before = [r[1] for r in (await conn.execute(text("PRAGMA table_info(sensors)"))).all()]
+        rows_before = (await conn.execute(text("SELECT * FROM sensor_registers ORDER BY id"))).all()
+    async with uid_engine.begin() as conn:
+        added = await conn.run_sync(add_missing_uid_columns)
+        again = await conn.run_sync(add_missing_uid_columns)
+    assert sorted(added) == ["sensor_registers.output_uid", "sensors.sensor_uid", "sensors.value_output_uid"]
+    assert again == []
+    async with uid_engine.connect() as conn:
+        after = [r[1] for r in (await conn.execute(text("PRAGMA table_info(sensors)"))).all()]
+        rows_after = (await conn.execute(text("SELECT * FROM sensor_registers ORDER BY id"))).all()
+        indexes = {r[1] for r in (await conn.execute(text("SELECT type, name FROM sqlite_master"))).all()}
+    assert after[: len(before)] == before
+    assert [tuple(r)[:-1] for r in rows_after] == [tuple(r) for r in rows_before]  # old data intact, uid appended
+    assert all(tuple(r)[-1] is None for r in rows_after)
+    assert {"ix_sensors_sensor_uid", "ix_sensor_registers_output_uid"} <= indexes
+
+
+async def test_backfill_is_deterministic(uid_engine: AsyncEngine) -> None:
+    await _upgrade(uid_engine)
+    got = await _uids(uid_engine)
+    assert got["sensor:probe-a"] == UIDS["sensor:probe-a"]
+    assert got["sensor:meter-b"] == UIDS["sensor:meter-b"]
+    assert got["reg:1:temp"] == UIDS["output:probe-a:temp:0"]
+    assert got["reg:2:hum"] == UIDS["output:probe-a:hum:0"]
+
+
+async def test_backfill_duplicate_names_get_distinct_uids_by_position(uid_engine: AsyncEngine) -> None:
+    await _upgrade(uid_engine)
+    got = await _uids(uid_engine)
+    assert got["reg:1:temp"] == UIDS["output:probe-a:temp:0"]
+    assert got["reg:3:temp"] == UIDS["output:probe-a:temp:1"]
+    assert got["reg:1:temp"] != got["reg:3:temp"]
+
+
+async def test_backfill_value_output_uid_for_every_sensor(uid_engine: AsyncEngine) -> None:
+    from app.core.platform_wire import value_output_uid
+
+    await _upgrade(uid_engine)
+    got = await _uids(uid_engine)
+    assert got["value:meter-b"] == UIDS["output:meter-b:@value:0"]
+    assert got["value:probe-a"] == value_output_uid(INSTALL, "probe-a")  # sensors with registers too
+
+
+async def test_backfill_twice_changes_nothing(uid_engine: AsyncEngine) -> None:
+    assert await _upgrade(uid_engine) == 2 + 2 + 3
+    before = await _uids(uid_engine)
+    assert await _upgrade(uid_engine) == 0
+    assert await _uids(uid_engine) == before
+
+
+async def test_rename_does_not_change_identifiers(uid_engine: AsyncEngine) -> None:
+    await _upgrade(uid_engine)
+    before = await _uids(uid_engine)
+    async with uid_engine.begin() as conn:
+        await conn.execute(text("UPDATE sensors SET name = 'meter-renamed' WHERE name = 'meter-b'"))
+        await conn.execute(text("UPDATE sensor_registers SET name = 'temp-renamed' WHERE id = 1"))
+    assert await _upgrade(uid_engine) == 0
+    after = await _uids(uid_engine)
+    assert after["sensor:meter-renamed"] == before["sensor:meter-b"]
+    assert after["value:meter-renamed"] == UIDS["output:meter-b:@value:0"]
+    assert after["reg:1:temp-renamed"] == before["reg:1:temp"]
+
+
+async def test_existing_uids_are_not_overwritten_and_k_counts_them(uid_engine: AsyncEngine) -> None:
+    async with uid_engine.begin() as conn:
+        await conn.run_sync(add_missing_uid_columns)
+        await conn.execute(text("UPDATE sensor_registers SET output_uid = 'kept' WHERE id = 1"))
+    await _upgrade(uid_engine)
+    got = await _uids(uid_engine)
+    assert got["reg:1:temp"] == "kept"
+    assert got["reg:3:temp"] == UIDS["output:probe-a:temp:1"]  # position still counts the filled row
+
+
+async def test_restore_and_upgrade_again_gives_same_uids(tmp_path: Path) -> None:
+    first = await _make_old_uid_db(tmp_path / "a.db")
+    await first.dispose()
+    shutil.copy(tmp_path / "a.db", tmp_path / "b.db")  # a restored copy of the old file
+    results = []
+    for name in ("a.db", "b.db"):
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / name}")
+        try:
+            await _upgrade(engine)
+            results.append(await _uids(engine))
+        finally:
+            await engine.dispose()
+    assert results[0] == results[1]
+    assert all(v is not None for v in results[0].values())
+
+
+async def test_different_install_id_gives_different_uids(tmp_path: Path) -> None:
+    other = "00000000-0000-4000-8000-000000000002"
+    results = []
+    for name, install in (("a.db", INSTALL), ("b.db", other)):
+        engine = await _make_old_uid_db(tmp_path / name)
+        try:
+            await _upgrade(engine, install)
+            results.append(await _uids(engine))
+        finally:
+            await engine.dispose()
+    assert results[0]["sensor:probe-a"] != results[1]["sensor:probe-a"]
+
+
+async def test_init_db_runs_both_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.db import session as session_module
+
+    engine = await _make_old_uid_db(tmp_path / "boot.db")
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(session_module, "engine", engine)
+    monkeypatch.setattr(
+        session_module, "async_session_factory",
+        async_sessionmaker(engine, expire_on_commit=False, autoflush=False),
+    )
+    monkeypatch.setattr(session_module.settings, "data_dir", data_dir)
+    try:
+        await session_module.init_db()
+        first = await _uids(engine)
+        await session_module.init_db()  # second boot: same ids, same install id
+        assert await _uids(engine) == first
+        assert all(v is not None for v in first.values())
+        from app.core.install_id import get_install_id
+        from app.core.platform_wire import sensor_uid
+
+        assert first["sensor:probe-a"] == sensor_uid(get_install_id(data_dir), "probe-a")
+    finally:
+        await engine.dispose()
+
+
+async def test_init_db_stops_on_corrupt_install_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.db import session as session_module
+
+    engine = await _make_old_uid_db(tmp_path / "boot.db")
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "install_id").write_text("garbage")
+    monkeypatch.setattr(session_module, "engine", engine)
+    monkeypatch.setattr(session_module.settings, "data_dir", tmp_path / "data")
+    try:
+        with pytest.raises(RuntimeError):
+            await session_module.init_db()
+    finally:
+        await engine.dispose()
+
+
+def test_driver_config_carries_output_uid() -> None:
+    from app.models.sensor import SensorRegister
+
+    reg = SensorRegister(id=1, sensor_id=1, name="temp", address=1, output_uid="uid-1")
+    assert reg.to_driver_config()["output_uid"] == "uid-1"
