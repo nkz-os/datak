@@ -43,6 +43,7 @@ class DriverOrchestrator:
         self._drivers: dict[int, BaseDriver] = {}
         self._formulas: dict[int, str] = {}
         self._twin_entities: dict[int, str | None] = {}
+        self._value_output_uids: dict[int, str | None] = {}
         self._running = False
         self._log = logger.bind(component="orchestrator")
 
@@ -70,6 +71,7 @@ class DriverOrchestrator:
         self._drivers.clear()
         self._formulas.clear()
         self._twin_entities.clear()
+        self._value_output_uids.clear()
         self._log.info("Orchestrator stopped")
 
     async def add_sensor(
@@ -84,6 +86,7 @@ class DriverOrchestrator:
         retry_count: int = 3,
         registers: list[dict[str, Any]] | None = None,
         twin_entity_id: str | None = None,
+        value_output_uid: str | None = None,
     ) -> bool:
         """
         Add and start a new sensor driver (hot-reload).
@@ -133,6 +136,7 @@ class DriverOrchestrator:
             # Store formula
             self._formulas[sensor_id] = formula
             self._twin_entities[sensor_id] = twin_entity_id
+            self._value_output_uids[sensor_id] = value_output_uid
 
             # Start driver
             await driver.start()
@@ -154,6 +158,10 @@ class DriverOrchestrator:
         """Platform Device (twin entity) a sensor publishes to, if any."""
         return self._twin_entities.get(sensor_id)
 
+    def get_value_output_uid(self, sensor_id: int) -> str | None:
+        """Stored identifier of the single value a register-less sensor publishes."""
+        return self._value_output_uids.get(sensor_id)
+
     async def remove_sensor(self, sensor_id: int) -> bool:
         """
         Stop and remove a sensor driver (hot-reload).
@@ -162,6 +170,7 @@ class DriverOrchestrator:
         """
         driver = self._drivers.pop(sensor_id, None)
         self._formulas.pop(sensor_id, None)
+        self._value_output_uids.pop(sensor_id, None)
 
         if driver:
             await driver.stop()

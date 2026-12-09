@@ -65,6 +65,11 @@ class TelemetryPipeline:
         )
 
         # 2) Forward northbound (best-effort)
+        output_uid = (
+            register_ctx.get("output_uid")
+            if register_ctx
+            else orchestrator.get_value_output_uid(sensor_id)
+        )
         ok = await cloud_sync.send_reading(
             sensor_id=sensor_id,
             sensor_name=sensor_name,
@@ -72,6 +77,7 @@ class TelemetryPipeline:
             timestamp=timestamp,
             attribute=register_ctx.get("twin_attribute") if register_ctx else None,
             entity_id=orchestrator.get_twin_entity_id(sensor_id),
+            output_uid=output_uid,
         )
         if not ok:
             self._log.debug("Northbound publish skipped/failed", sensor_id=sensor_id, sensor_name=sensor_name)

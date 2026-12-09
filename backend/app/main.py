@@ -132,6 +132,7 @@ async def load_active_sensors(session_factory: Any) -> int:
                     retry_count=sensor.retry_count,
                     registers=register_configs,
                     twin_entity_id=sensor.twin_entity_id,
+                    value_output_uid=sensor.value_output_uid,
                 )
 
         logger.info("Loaded active sensors", count=len(sensors_list))

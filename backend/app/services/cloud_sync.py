@@ -130,6 +130,7 @@ class CloudSync:
         timestamp: datetime,
         entity_id: str | None = None,
         attribute: str | None = None,
+        output_uid: str | None = None,  # noqa: ARG002 - accepted now, used by the platform link
     ) -> bool:
         """
         Publish a sensor reading to the Digital Twin via MQTT.

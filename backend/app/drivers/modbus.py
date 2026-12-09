@@ -455,6 +455,7 @@ class ModbusDriver(BaseDriver):
                     self._nonfinite_warned.discard(str(reg.get("name", f"reg_{reg['address']}")))
                     results.append({
                         "register_id": reg["id"],
+                        "output_uid": reg.get("output_uid"),
                         "name": reg.get("name", f"reg_{reg['address']}"),
                         "address": reg["address"],
                         "raw_value": val,
