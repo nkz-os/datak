@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { api } from '../api'
+import { useAuthStore } from '../stores/auth'
+import type { PlatformLinkStatus } from '../stores/sensors'
 
 const deviceProfile = ref<object | null>(null)
 const bufferStatus = ref({ unsynced_count: 0, synced_count: 0, cloud_available: true })
@@ -47,6 +49,205 @@ function handleTypeChange() {
     }
   }
 }
+
+// --- Platform link ---------------------------------------------------------
+const authStore = useAuthStore()
+const linkStatus = ref<PlatformLinkStatus | null>(null)
+const linkUnreachable = ref(false)
+const pairUrl = ref('')
+const pairCode = ref('') // typed once; cleared after every attempt; never stored or logged
+const pairing = ref(false)
+const pairError = ref<string | null>(null)
+const unpairing = ref(false)
+let linkTimer: ReturnType<typeof setInterval> | null = null
+const LINK_REFRESH_MS = 15000
+
+const INSTALL_ID_ALARM = 'install_id_invalid'
+
+const PAIR_ERROR_TEXT: Record<string, string> = {
+  pairing_failed: 'The platform did not accept the pairing code. Check the code and try again; each code works once.',
+  mqtt_username_mismatch: 'The platform and this logger disagree on the messaging account. Ask the platform administrator for a new code.',
+  unreachable: 'Cannot reach the platform. Check the address and the network.',
+  install_id_invalid: 'The identity of this installation cannot be read. Pairing is disabled until it is repaired.',
+  storage_failed: 'This logger could not save the pairing. Check the disk space and the permissions of its data folder, then try again.',
+}
+
+const ALARM_TEXT: Record<string, string> = {
+  install_id_invalid: 'The identity of this installation cannot be read. Pairing is disabled until it is repaired.',
+  link_unreadable: 'The stored link with the platform cannot be read.',
+  applied_document_lost: 'The stored routing was lost; outputs configured only on the platform have stopped until the platform sends it again.',
+}
+
+const REJECTION_TEXT: Record<string, string> = {
+  omits_published: 'The platform routing leaves out outputs that are already published.',
+  malformed: 'The platform routing document is not valid.',
+  duplicate_output: 'The platform routing lists the same output twice.',
+  unknown_id: 'The platform routing names outputs this logger does not have.',
+  bad_external_id: 'The platform routing uses a device name that is not allowed.',
+  cutover_mismatch: 'The first platform routing differs from what gateway.yaml publishes today, so it was not applied.',
+}
+
+const PROBLEM_TEXT: Record<string, string> = {
+  omitted: 'left out',
+  duplicate: 'listed twice',
+  unmatched: 'not matched to a platform device',
+  unknown: 'not known to this logger',
+  bad_external_id: 'device name not allowed',
+  topic: 'topic differs from gateway.yaml',
+  key: 'key differs from gateway.yaml',
+  statistics: 'statistics differ from gateway.yaml',
+  window: 'window differs from gateway.yaml',
+  hash_mismatch: 'content does not match its fingerprint',
+  apikey_unusable: 'the stored platform key cannot form a topic',
+  storage_failed: 'could not be saved on this logger; it will be tried again',
+  window_out_of_range: 'window must be between 60 and 86400 seconds',
+  unknown_statistic: 'unknown statistic name',
+  duplicate_key: 'two outputs publish the same key',
+}
+
+// Under a "not valid" rejection the same words name a malformed field, not a difference.
+const MALFORMED_PROBLEM_TEXT: Record<string, string> = {
+  'document is not an object': 'the document is not an object',
+  schema: 'unexpected schema',
+  version: 'version is missing or not valid',
+  devices: 'devices are missing or not valid',
+  removed: 'removed list is not valid',
+  externalId: 'device name is missing or not valid',
+  windowSeconds: 'window is not a whole number',
+  outputs: 'outputs are missing or not valid',
+  sensorUid: 'sensor id is missing or not valid',
+  outputUid: 'output id is missing or not valid',
+  key: 'key is missing or not valid',
+  statistics: 'statistics are not valid',
+}
+
+const DECLARATION_ERROR_TEXT: Record<string, string> = {
+  too_large: 'The sensor declaration is too large to send.',
+  too_many_sensors: 'This logger has more sensors than the platform accepts.',
+  too_many_outputs: 'A sensor has more outputs than the platform accepts.',
+  invalid: 'The platform rejected the declaration.',
+  hash_disagreement: 'The platform computed a different fingerprint for the declaration; it will be sent again.',
+}
+
+const LAST_ERROR_TEXT: Record<string, string> = {
+  unreachable: 'Cannot reach the platform.',
+  unauthorized: 'The platform did not accept the credential of this logger.',
+  unexpected_response: 'The platform sent an unexpected answer.',
+  internal_error: 'Internal error while contacting the platform.',
+  declaration_unavailable: 'The sensor declaration is not available.',
+  storage_failed: 'This logger could not save a file; it will try again.',
+  no_credential: 'This logger has no credential for the platform.',
+}
+
+// Known values get a fixed sentence; anything else is shown as plain text.
+function known(map: Record<string, string>, value: string | null | undefined): string {
+  if (!value) return ''
+  return map[value] ?? value
+}
+
+// The MQTT state comes with the status; typed here so the shared store type stays as it is.
+type LinkStatusWithMqtt = PlatformLinkStatus & { mqtt?: { connected: boolean } }
+
+function problemText(reason: string, problem: string | undefined): string {
+  if (reason === 'malformed' && problem && MALFORMED_PROBLEM_TEXT[problem]) {
+    return MALFORMED_PROBLEM_TEXT[problem]
+  }
+  return known(PROBLEM_TEXT, problem)
+}
+
+const isAdmin = computed(() => authStore.isAdmin)
+const installIdAlarm = computed(() => linkStatus.value?.routing.alarm === INSTALL_ID_ALARM)
+const canPair = computed(
+  () => !pairing.value && !installIdAlarm.value && pairUrl.value.trim() !== '' && pairCode.value !== ''
+)
+
+const mqttText = computed(() => {
+  const m = (linkStatus.value as LinkStatusWithMqtt | null)?.mqtt
+  if (!m) return ''
+  return m.connected ? 'Connected' : 'Not connected, trying again'
+})
+
+const modeText = computed(() =>
+  linkStatus.value?.routing.mode === 'platform'
+    ? 'configured from the platform'
+    : 'publishing from gateway.yaml'
+)
+
+const declarationText = computed(() => {
+  const d = linkStatus.value?.declaration
+  if (!d) return ''
+  if (d.error === 'hash_disagreement') return 'Not confirmed by the platform'
+  if (d.error) return 'Rejected'
+  if (d.accepted) return 'Accepted by the platform'
+  if (d.hash) return 'Sent, waiting for the platform'
+  return 'Not sent yet'
+})
+
+function formatTime(value: string | null | undefined): string {
+  if (!value) return 'never'
+  const d = new Date(value)
+  return isNaN(d.getTime()) ? value : d.toLocaleString()
+}
+
+async function fetchLinkStatus() {
+  try {
+    const response = await api.get<PlatformLinkStatus>('/api/platform-link')
+    linkStatus.value = response.data
+    linkUnreachable.value = false
+  } catch {
+    linkUnreachable.value = true
+  }
+}
+
+async function pairWithPlatform() {
+  if (!canPair.value) return
+  pairing.value = true
+  pairError.value = null
+  const payload = { platform_url: pairUrl.value.trim(), code: pairCode.value }
+  pairCode.value = ''
+  try {
+    const response = await api.post<PlatformLinkStatus>('/api/platform-link/pair', payload)
+    linkStatus.value = response.data
+    linkUnreachable.value = false
+    pairUrl.value = ''
+  } catch (e: any) {
+    const detail = e?.response?.data?.detail
+    if (typeof detail === 'string') {
+      pairError.value = PAIR_ERROR_TEXT[detail] ?? detail
+    } else if (e?.response) {
+      pairError.value = 'Pairing failed.'
+    } else {
+      pairError.value = PAIR_ERROR_TEXT.unreachable
+    }
+  } finally {
+    payload.code = ''
+    pairCode.value = ''
+    pairing.value = false
+  }
+}
+
+async function unpairFromPlatform() {
+  if (!confirm('Unpair this logger from the platform?\n\nAfter unpairing, this logger publishes only what its gateway.yaml configures.')) return
+  unpairing.value = true
+  try {
+    await api.delete('/api/platform-link')
+    await fetchLinkStatus()
+  } catch (e: any) {
+    alert('Unpair failed: ' + (typeof e?.response?.data?.detail === 'string' ? e.response.data.detail : e.message))
+  } finally {
+    unpairing.value = false
+  }
+}
+
+onMounted(() => {
+  fetchLinkStatus()
+  linkTimer = setInterval(fetchLinkStatus, LINK_REFRESH_MS)
+})
+
+onUnmounted(() => {
+  if (linkTimer !== null) clearInterval(linkTimer)
+  linkTimer = null
+})
 
 onMounted(async () => {
   await Promise.all([
@@ -168,6 +369,113 @@ async function exportConfig() {
     </div>
 
     <div class="config-grid">
+      <!-- Platform link -->
+      <div class="card">
+        <div class="card-header">
+          <h2 class="card-title">Platform link</h2>
+          <button
+            v-if="isAdmin && linkStatus?.paired"
+            class="btn btn-secondary"
+            :disabled="unpairing"
+            @click="unpairFromPlatform"
+          >
+            <i :class="['pi', unpairing ? 'pi-spin pi-spinner' : 'pi-link']"></i>
+            Unpair
+          </button>
+        </div>
+
+        <p v-if="linkUnreachable" style="color: var(--text-muted); margin-bottom: 1rem;">
+          Cannot reach the logger backend.<template v-if="linkStatus"> Showing the last known state.</template>
+        </p>
+
+        <p v-if="linkStatus?.routing.alarm" style="color: var(--warning); margin-bottom: 1rem;">
+          <i class="pi pi-exclamation-triangle"></i>
+          {{ known(ALARM_TEXT, linkStatus.routing.alarm) }}
+        </p>
+
+        <!-- Paired -->
+        <div v-if="linkStatus?.paired" class="form-grid">
+          <div class="form-group full-width">
+            <label>Platform address</label>
+            <div>{{ linkStatus.platform_url }}</div>
+          </div>
+          <div class="form-group">
+            <label>Last contact</label>
+            <div>{{ formatTime(linkStatus.last_poll_at) }}</div>
+            <small v-if="linkStatus.last_error" class="help-text">
+              {{ known(LAST_ERROR_TEXT, linkStatus.last_error) }}
+            </small>
+          </div>
+          <div v-if="mqttText" class="form-group">
+            <label>Messaging connection</label>
+            <div>{{ mqttText }}</div>
+          </div>
+          <div class="form-group">
+            <label>Mode</label>
+            <div>{{ modeText }}</div>
+          </div>
+          <div class="form-group">
+            <label>Sensor declaration</label>
+            <div>{{ declarationText }}</div>
+            <small v-if="linkStatus.declaration.error" class="help-text">
+              {{ known(DECLARATION_ERROR_TEXT, linkStatus.declaration.error) }}
+            </small>
+          </div>
+          <div v-if="linkStatus.routing.last_rejection" class="form-group full-width">
+            <label>Last routing rejected</label>
+            <div>{{ known(REJECTION_TEXT, linkStatus.routing.last_rejection.reason) }}</div>
+            <ul v-if="linkStatus.routing.last_rejection.details.length > 0" style="margin: 0.5rem 0 0 1.25rem;">
+              <li v-for="(d, i) in linkStatus.routing.last_rejection.details" :key="i">
+                <strong v-if="d.name || d.outputUid">{{ d.name || d.outputUid }}</strong>
+                <span v-if="d.problem"> ({{ problemText(linkStatus.routing.last_rejection.reason, d.problem) }})</span>
+                <small v-if="d.hint === 'set_twin_attribute'" class="help-text">
+                  Set the Digital Twin attribute of this output on the logger so the platform can match it.
+                </small>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Unpaired -->
+        <div v-else-if="linkStatus" class="form-grid">
+          <template v-if="isAdmin">
+            <div class="form-group full-width">
+              <label>Platform address (https://…)</label>
+              <input
+                v-model="pairUrl"
+                class="form-input"
+                type="url"
+                placeholder="https://platform.example"
+                autocomplete="off"
+                :disabled="installIdAlarm || pairing"
+              />
+            </div>
+            <div class="form-group full-width">
+              <label>Pairing code</label>
+              <input
+                v-model="pairCode"
+                class="form-input"
+                type="password"
+                autocomplete="off"
+                :disabled="installIdAlarm || pairing"
+                @keyup.enter="pairWithPlatform"
+              />
+              <small class="help-text">One-time code from the platform. It is not stored.</small>
+            </div>
+            <div class="form-group full-width">
+              <button class="btn btn-primary" :disabled="!canPair" @click="pairWithPlatform">
+                <i :class="['pi', pairing ? 'pi-spin pi-spinner' : 'pi-link']"></i>
+                Pair
+              </button>
+            </div>
+            <p v-if="pairError" class="full-width" style="color: var(--warning);">{{ pairError }}</p>
+          </template>
+          <p v-else class="full-width" style="color: var(--text-muted);">
+            Not paired. An administrator can pair this logger with a platform.
+          </p>
+        </div>
+      </div>
+
       <!-- System Settings -->
       <div class="card">
         <div class="card-header">

@@ -5,6 +5,7 @@ import { api } from '../api'
 export interface Register {
     id?: number
     name: string
+    output_uid?: string
     address: number
     count: number
     register_type: string
@@ -19,6 +20,8 @@ export interface Register {
 export interface Sensor {
     id: number
     name: string
+    sensor_uid?: string | null
+    value_output_uid?: string | null
     description?: string
     protocol: string
     connection_params: Record<string, unknown>
@@ -31,6 +34,38 @@ export interface Sensor {
     last_value?: number
     error_count: number
     registers?: Register[]
+}
+
+// GET /api/platform-link: what the logger knows about its link with the platform.
+export interface PlatformLinkStatus {
+    paired: boolean
+    platform_url: string | null
+    datalogger_id: string | null
+    last_poll_at: string | null
+    last_error: string | null
+    declaration: { hash: string | null; accepted: boolean; error: string | null }
+    routing: {
+        version: number | null
+        applied_at: string | null
+        last_rejection: {
+            reason: string
+            details: Array<{
+                outputUid?: string
+                name?: string
+                problem?: string
+                hint?: string
+                inferred?: boolean
+            }>
+        } | null
+        alarm: string | null
+        mode: 'platform' | 'gateway_yaml'
+    }
+    sensors: Array<{
+        sensor_uid: string
+        name: string
+        external_ids: string[]
+        published_outputs: number
+    }>
 }
 
 export const useSensorStore = defineStore('sensors', () => {

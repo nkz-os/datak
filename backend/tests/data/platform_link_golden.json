@@ -1,0 +1,146 @@
+{
+ "declaration": {
+  "schema": "nkz-datalogger-declaration/1",
+  "sensors": [
+   {
+    "active": true,
+    "description": "Aire — caseta",
+    "legacy": {
+     "externalId": "dev-a"
+    },
+    "maker": {
+     "brand": null,
+     "manufacturer": null,
+     "model": null
+    },
+    "name": "probe-a",
+    "outputs": [
+     {
+      "legacy": {
+       "key": "airTemperature"
+      },
+      "name": "temp",
+      "outputUid": "97542a55-aea1-57fb-a29a-5bf6ab6b094b",
+      "unit": "°C",
+      "valueType": "Number"
+     },
+     {
+      "legacy": {
+       "key": null
+      },
+      "name": "hum",
+      "outputUid": "b90b1680-9791-57ef-b712-e8126a4fa640",
+      "unit": "%",
+      "valueType": "Number"
+     }
+    ],
+    "pollSeconds": 1,
+    "readOnly": false,
+    "sensorUid": "bcb1d2c4-c97b-5460-a3b3-9baa4001ce15"
+   },
+   {
+    "active": true,
+    "description": null,
+    "legacy": {
+     "externalId": null
+    },
+    "maker": {
+     "brand": null,
+     "manufacturer": null,
+     "model": null
+    },
+    "name": "meter-b",
+    "outputs": [
+     {
+      "legacy": {
+       "key": null
+      },
+      "name": "meter-b",
+      "outputUid": "bff0a016-66ad-55ee-a79f-04db50464aae",
+      "unit": "L",
+      "valueType": "Number"
+     }
+    ],
+    "pollSeconds": 60,
+    "readOnly": true,
+    "sensorUid": "d1580434-beb1-5ca8-9243-6c4ec191dd07"
+   }
+  ],
+  "software": {
+   "name": "DaTaK",
+   "version": "0.0.0-test"
+  }
+ },
+ "declarationHash": "f88381c8254f14f39f94ed6eb9df6ffcd333d57b6578bfecdc36bc3e4a25c61a",
+ "externalIdInvalid": [
+  "",
+  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "a/b",
+  "a b",
+  "ñ",
+  "a:b"
+ ],
+ "externalIdRule": "^[A-Za-z0-9_.-]{1,64}$",
+ "externalIdValid": [
+  "dev-a",
+  "A.b_c-1",
+  "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+ ],
+ "installId": "00000000-0000-4000-8000-000000000001",
+ "routing": {
+  "devices": [
+   {
+    "externalId": "dev-a",
+    "outputs": [
+     {
+      "key": "t",
+      "outputUid": "97542a55-aea1-57fb-a29a-5bf6ab6b094b",
+      "sensorUid": "bcb1d2c4-c97b-5460-a3b3-9baa4001ce15",
+      "statistics": {
+       "max": "tMax",
+       "mean": "t"
+      }
+     },
+     {
+      "key": "h",
+      "outputUid": "b90b1680-9791-57ef-b712-e8126a4fa640",
+      "sensorUid": "bcb1d2c4-c97b-5460-a3b3-9baa4001ce15",
+      "statistics": {}
+     }
+    ],
+    "windowSeconds": 60
+   },
+   {
+    "externalId": "dev-b",
+    "outputs": [
+     {
+      "key": "waterConsumption",
+      "outputUid": "bff0a016-66ad-55ee-a79f-04db50464aae",
+      "sensorUid": "d1580434-beb1-5ca8-9243-6c4ec191dd07",
+      "statistics": {}
+     }
+    ],
+    "windowSeconds": null
+   }
+  ],
+  "removed": [
+   "86574b8e-5f95-5046-85ad-abbbd946a831"
+  ],
+  "schema": "nkz-datalogger-routing/1",
+  "version": 7
+ },
+ "routingHash": "cc51825d712a36294ca963722a37eca4b9536c43945f36bc4474a4601a656df0",
+ "topic": {
+  "apikey": "0123456789abcdef",
+  "expected": "/0123456789abcdef/dev-a/attrs",
+  "externalId": "dev-a"
+ },
+ "uids": {
+  "output:meter-b:@value:0": "bff0a016-66ad-55ee-a79f-04db50464aae",
+  "output:probe-a:hum:0": "b90b1680-9791-57ef-b712-e8126a4fa640",
+  "output:probe-a:temp:0": "97542a55-aea1-57fb-a29a-5bf6ab6b094b",
+  "output:probe-a:temp:1": "86574b8e-5f95-5046-85ad-abbbd946a831",
+  "sensor:meter-b": "d1580434-beb1-5ca8-9243-6c4ec191dd07",
+  "sensor:probe-a": "bcb1d2c4-c97b-5460-a3b3-9baa4001ce15"
+ }
+}

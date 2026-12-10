@@ -19,7 +19,9 @@ from app.config import get_settings
 from app.core.sdm import get_sdm_attribute as _get_sdm_attribute
 from app.db.session import async_session_factory
 from app.models.sensor import Sensor
+from app.services.link_store import LinkState, LinkStore, MqttTarget, effective_mqtt
 from app.services.northbound_window import WindowAggregator
+from app.services.platform_routing import get_engine
 
 logger = structlog.get_logger()
 settings = get_settings()
@@ -40,6 +42,7 @@ class Route:
     key: str
     statistics: dict[str, str] = field(default_factory=dict)  # empty = legacy single value
     window_s: int | None = None  # per-Device window; None = gateway-wide interval
+    external_id: str | None = None  # set only for routes from a platform document
 
 
 def _iso_utc(ts: datetime) -> str:
@@ -62,11 +65,60 @@ class CloudSync:
         self._connected = False
         self._reconnecting = False
         self._reconnect_lock = asyncio.Lock()
+        # Serialises restart(): two overlapping stop/start pairs could leak a client.
+        self._lifecycle_lock = asyncio.Lock()
         self._reconnect_attempts = 0
         self._reconnect_task: asyncio.Task[None] | None = None
         self._skip_logged: set[tuple[str, ...]] = set()
+        # topic -> externalId, filled only by routes from a platform document, so log lines
+        # never carry such a topic (it embeds the apikey). Empty for an unpaired logger.
+        self._external_by_topic: dict[str, str] = {}
         self._window: WindowAggregator | None = None
         self._flush_task: asyncio.Task[None] | None = None
+        # Platform link: read once by start(), or told by set_link() when it changes.
+        self._link: LinkState | None = None
+        self._link_loaded = False
+
+    def set_link(self, link: LinkState | None) -> None:
+        """Tell the publisher the current link state (None = unpaired).
+
+        Takes effect for readings from now on and for the next (re)connection; it does
+        not reconnect by itself.
+        """
+        old = self._link
+        key_gone = old is not None and (link is None or link.apikey != old.apikey)
+        if key_gone and self._window is not None and self._external_by_topic:
+            # Windows still open on the old document topics must not outlive their link: they
+            # would be logged with the apikey or sent to the wrong broker. gateway.yaml windows
+            # are other topics and stay. Only the count is logged.
+            dropped = self._window.discard_topics(self._external_by_topic)
+            if dropped:
+                self._log.info("Open platform windows dropped", count=dropped)
+        self._link = link
+        self._link_loaded = True
+        if link is None or (old is not None and link.apikey != old.apikey):
+            # Back to gateway.yaml (or a new key): its log lines name topics again, as before the link.
+            self._external_by_topic.clear()
+
+    @property
+    def has_link(self) -> bool:
+        """True while the logger is paired (the publisher follows the platform broker)."""
+        return self._link is not None
+
+    def _load_link_once(self) -> None:
+        if self._link_loaded:
+            return
+        self._link_loaded = True
+        try:
+            self._link = LinkStore(settings.data_dir).load_link()
+        except RuntimeError as e:
+            # Message carries the exception type only, never file content.
+            self._log.error("Platform link unreadable; running unpaired", error=str(e))
+            self._link = None
+
+    def _target(self) -> MqttTarget:
+        """Connection target, enabled flag and timestamp flag. No I/O."""
+        return effective_mqtt(settings, self._link)
 
     @property
     def is_healthy(self) -> bool:
@@ -75,25 +127,27 @@ class CloudSync:
 
     async def start(self) -> None:
         """Connect to the remote MQTT broker."""
-        if not settings.digital_twin_enabled:
+        self._load_link_once()
+        target = self._target()
+        if not target.enabled:
             self._log.info("Digital Twin integration disabled")
             return
 
-        if not settings.digital_twin_host:
+        if not target.host:
             self._log.warning("Digital Twin enabled but no host configured")
             return
 
         try:
             tls_context = None
-            if settings.digital_twin_port in (8883, 443):
+            if target.tls:
                 import ssl
                 tls_context = ssl.create_default_context()
 
             self._client = aiomqtt.Client(
-                hostname=settings.digital_twin_host,
-                port=settings.digital_twin_port,
-                username=settings.digital_twin_username,
-                password=settings.digital_twin_password,
+                hostname=target.host,
+                port=target.port,
+                username=target.username,
+                password=target.password,
                 transport="tcp",
                 timeout=10,
                 tls_context=tls_context,
@@ -105,14 +159,20 @@ class CloudSync:
 
             self._log.info(
                 "Cloud sync connected",
-                host=settings.digital_twin_host,
-                port=settings.digital_twin_port,
+                host=target.host,
+                port=target.port,
                 tls=bool(tls_context),
             )
 
         except Exception as e:
             self._log.error("Failed to connect to Digital Twin MQTT", error=str(e))
             self._connected = False
+
+    async def restart(self) -> None:
+        """Stop then start, one restart at a time (settings, pairing and reconnect use this)."""
+        async with self._lifecycle_lock:
+            await self.stop()
+            await self.start()
 
     async def stop(self) -> None:
         """Disconnect from the remote MQTT broker."""
@@ -130,6 +190,7 @@ class CloudSync:
         timestamp: datetime,
         entity_id: str | None = None,
         attribute: str | None = None,
+        output_uid: str | None = None,
     ) -> bool:
         """
         Publish a sensor reading to the Digital Twin via MQTT.
@@ -141,11 +202,32 @@ class CloudSync:
         Returns False (without blocking) if the client is disconnected
         or reconnecting — the reconnect loop will restore service.
         """
-        if not settings.digital_twin_enabled:
+        target = self._target()
+        if not target.enabled:
             return False
 
         final_attr = attribute or _get_sdm_attribute(sensor_name)
-        route = self._resolve_route(sensor_name, entity_id, final_attr)
+        engine = get_engine()
+        if self._link is not None and engine is not None and engine.has_document:
+            # Only a paired logger takes this path. An applied platform document decides everything; no guessing for outputs it lacks.
+            publication = engine.route_for(output_uid) if output_uid else None
+            if publication is None:
+                self._skip_once(
+                    ("unrouted", output_uid or ""),
+                    "Reading skipped: output not in routing document",
+                    sensor_name=sensor_name,
+                    output_uid=output_uid,
+                )
+                return False
+            doc_route = Route(
+                publication.topic, publication.key, dict(publication.statistics),
+                publication.window_s, publication.external_id,
+            )
+            if doc_route.external_id:
+                self._external_by_topic[doc_route.topic] = doc_route.external_id
+            route: Route | None = doc_route
+        else:
+            route = self._resolve_route(sensor_name, entity_id, final_attr)
         if route is None:
             return False
 
@@ -165,7 +247,7 @@ class CloudSync:
 
         topic, key = route.topic, route.key
         body: dict[str, Any] = {key: value}
-        if settings.digital_twin_send_timestamp:
+        if target.send_timestamp:
             body["TimeInstant"] = _iso_utc(timestamp)
         ok = await self._publish(topic, body)
         if ok:
@@ -198,21 +280,27 @@ class CloudSync:
             return 0
         now = now or datetime.now(UTC)
         sent = 0
+        send_timestamp = self._target().send_timestamp
         for window in self._window.pop_closed(now, grace_s=_WINDOW_GRACE_S):
             body: dict[str, Any] = dict(window.values)
-            if settings.digital_twin_send_timestamp:
+            if send_timestamp:
                 body["TimeInstant"] = _iso_utc(window.end)
             if await self._publish(window.topic, body):
                 sent += 1
-                self._log.debug("Twin window", topic=window.topic, end=body.get("TimeInstant"),
+                self._log.debug("Twin window", **self._where(window.topic), end=body.get("TimeInstant"),
                                 keys=len(window.values))
             else:
-                self._log.warning("Twin window not sent", topic=window.topic,
+                self._log.warning("Twin window not sent", **self._where(window.topic),
                                   window_end=_iso_utc(window.end), keys=len(window.values))
         if self._window.late_dropped:
             self._log.warning("Late readings dropped", count=self._window.late_dropped)
             self._window.late_dropped = 0
         return sent
+
+    def _where(self, topic: str) -> dict[str, str]:
+        """Log field naming a route: externalId for a document route, else the topic as before."""
+        external_id = self._external_by_topic.get(topic)
+        return {"external_id": external_id} if external_id else {"topic": topic}
 
     async def _flush_loop(self) -> None:
         while True:
@@ -297,6 +385,16 @@ class CloudSync:
         self._skip_logged.add(token)
         self._log.warning(event, **ctx)
 
+    def retry_if_down(self) -> None:
+        """Start the reconnect loop when the target is enabled and not connected.
+
+        Used by the platform link after it restarts the publisher; the unpaired boot path
+        never calls it (a failed boot connect is not retried, as before the link).
+        """
+        target = self._target()
+        if target.enabled and target.host and not self.is_healthy:
+            self._trigger_reconnect()
+
     def _trigger_reconnect(self) -> None:
         """Schedule a reconnection attempt if one isn't already running."""
         if not self._reconnecting:
@@ -329,8 +427,13 @@ class CloudSync:
                 )
                 await asyncio.sleep(delay)
 
-                await self.stop()
-                await self.start()
+                target = self._target()
+                if not target.enabled or not target.host:
+                    # Switched off or unpaired to a disabled yaml meanwhile: nothing to restore.
+                    self._log.info("Reconnect abandoned: publisher disabled or no host")
+                    break
+
+                await self.restart()
 
                 if self._connected:
                     self._log.info(

@@ -1,5 +1,6 @@
 """Sensor CRUD and management routes."""
 
+import uuid
 from datetime import datetime
 from typing import Any, Literal
 
@@ -9,6 +10,12 @@ from sqlalchemy import select
 
 from app.api.deps import CurrentUser, DbSession, OperatorUser
 from app.core.formula import validate_formula
+from app.core.output_identity import (
+    DUPLICATE_NAMES_MESSAGE,
+    OutputIdentityError,
+    assign_output_uids,
+    check_unique_names,
+)
 from app.drivers.base import ReadOnlyEndpointError
 from app.drivers.modbus_bus import row_refuses_writes
 from app.drivers.register_decode import validate_decoding
@@ -40,6 +47,8 @@ class RegisterCreate(BaseModel):
     word_order: Literal["high_first", "low_first"] | None = "high_first"
     bit_offset: int | None = Field(default=None, ge=0, le=15)
     bit_length: int | None = Field(default=None, ge=1, le=16)
+    # Sent back by a client on edit to keep the identity of an output; ignored on create.
+    output_uid: str | None = None
 
     @model_validator(mode="after")
     def _check_decoding(self) -> "RegisterCreate":
@@ -61,6 +70,7 @@ class RegisterResponse(BaseModel):
     """Register response with last value."""
     id: int
     name: str
+    output_uid: str | None = None
     address: int
     count: int
     register_type: str
@@ -128,6 +138,8 @@ class SensorResponse(BaseModel):
 
     id: int
     name: str
+    sensor_uid: str | None = None
+    value_output_uid: str | None = None
     description: str | None
     protocol: str
     connection_params: dict[str, Any]
@@ -249,6 +261,11 @@ async def create_sensor(
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="Sensor with this name already exists")
 
+    try:
+        check_unique_names([reg.name for reg in body.registers])
+    except OutputIdentityError:
+        raise HTTPException(status_code=422, detail=DUPLICATE_NAMES_MESSAGE) from None
+
     # Create sensor
     # Create registers
     register_records: list[SensorRegister] = []
@@ -256,6 +273,7 @@ async def create_sensor(
         register_records.append(
             SensorRegister(
                 name=reg.name,
+                output_uid=str(uuid.uuid4()),
                 address=reg.address,
                 count=reg.count,
                 register_type=reg.register_type,
@@ -272,6 +290,8 @@ async def create_sensor(
 
     sensor = Sensor(
         name=body.name,
+        sensor_uid=str(uuid.uuid4()),
+        value_output_uid=str(uuid.uuid4()),
         description=body.description,
         protocol=body.protocol,
         connection_params=body.connection_params,
@@ -304,6 +324,7 @@ async def create_sensor(
             retry_count=sensor.retry_count,
             registers=register_configs if register_configs else None,
             twin_entity_id=sensor.twin_entity_id,
+            value_output_uid=sensor.value_output_uid,
         )
 
     # Audit log
@@ -354,17 +375,35 @@ async def update_sensor(
 
     # Handle registers separately (replace all)
     if "registers" in update_data:
+        reg_list = update_data.pop("registers")
+        sent_uids = [reg["output_uid"] for reg in reg_list if reg.get("output_uid")]
+        foreign: set[str] = set()
+        if sent_uids:
+            rows = await db.execute(
+                select(SensorRegister.output_uid).where(
+                    SensorRegister.output_uid.in_(sent_uids),
+                    SensorRegister.sensor_id != sensor.id,
+                )
+            )
+            foreign = {uid for (uid,) in rows.all() if uid}
+        try:
+            output_uids = assign_output_uids(
+                [(r.name, r.output_uid) for r in sensor.registers], reg_list, foreign
+            )
+        except OutputIdentityError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+
         # Delete existing registers
         from sqlalchemy import delete as sql_delete
         await db.execute(
             sql_delete(SensorRegister).where(SensorRegister.sensor_id == sensor.id)
         )
-        # Create new ones
-        reg_list = update_data.pop("registers")
-        for reg in reg_list:
+        # Create new ones (identifiers carried over by assign_output_uids)
+        for reg, output_uid in zip(reg_list, output_uids, strict=True):
             db.add(SensorRegister(
                 sensor_id=sensor.id,
                 name=reg["name"],
+                output_uid=output_uid,
                 address=reg["address"],
                 count=reg.get("count", 1),
                 register_type=reg.get("register_type", "holding"),
@@ -415,6 +454,7 @@ async def update_sensor(
                 retry_count=sensor.retry_count,
                 registers=register_configs if register_configs else None,
                 twin_entity_id=sensor.twin_entity_id,
+                value_output_uid=sensor.value_output_uid,
             )
         else:
             await orchestrator.remove_sensor(sensor.id)

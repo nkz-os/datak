@@ -1,5 +1,6 @@
 """Configuration and device profile routes."""
 
+import uuid
 from datetime import datetime
 from typing import Any
 
@@ -88,12 +89,11 @@ async def update_system_config(
     from app.db.influx import influx_client
     await influx_client.update_retention_policy(body.influxdb_retention_days)
 
-    # Restart Cloud Sync if needed
-    if body.digital_twin_enabled:
-        await cloud_sync.stop()
-        await cloud_sync.start()
-    else:
-        await cloud_sync.stop()
+    # Restart Cloud Sync; start() decides from the effective target (a paired logger
+    # publishes regardless of the yaml flag, an unpaired one stays stopped when it is off).
+    await cloud_sync.restart()
+    if cloud_sync.has_link:
+        cloud_sync.retry_if_down()  # an unpaired logger is left as on main: no retry
 
     return body
 
@@ -184,6 +184,13 @@ async def export_configuration(
     return config
 
 
+# Identifiers are never taken from a document.
+_IDENTIFIER_KEYS = ("sensor_uid", "value_output_uid")
+# Never applied to an existing sensor. Assigning a list of dicts to "registers" used to
+# empty the sensor's registers before failing, which would drop their identifiers.
+_IMPORT_SKIPPED_KEYS = ("name", "registers", *_IDENTIFIER_KEYS)
+
+
 @router.post("/import")
 async def import_configuration(
     request: Request,
@@ -220,14 +227,21 @@ async def import_configuration(
 
             if existing:
                 # Update existing sensor
+                if "registers" in sensor_data:
+                    errors.append(f"{name}: registers are not imported for an existing sensor")
                 for key, value in sensor_data.items():
-                    if key != "name" and hasattr(existing, key):
+                    if key not in _IMPORT_SKIPPED_KEYS and hasattr(existing, key):
                         setattr(existing, key, value)
                 existing.updated_at = datetime.utcnow()
                 updated += 1
             else:
                 # Create new sensor
-                sensor = Sensor(**sensor_data)
+                fields = {k: v for k, v in sensor_data.items() if k not in _IDENTIFIER_KEYS}
+                sensor = Sensor(
+                    **fields,
+                    sensor_uid=str(uuid.uuid4()),
+                    value_output_uid=str(uuid.uuid4()),
+                )
                 db.add(sensor)
                 imported += 1
 
