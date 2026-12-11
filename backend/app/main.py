@@ -54,7 +54,7 @@ def configure_stdlib_logging(level_name: str) -> int:
         level = logging.INFO
     logging.basicConfig(level=level, format="%(message)s", stream=sys.stdout, force=True)
     # Third-party chatter stays at WARNING; our own modules follow the setting.
-    for noisy in ("pymodbus", "httpx", "httpcore", "aiosqlite", "urllib3"):
+    for noisy in ("pymodbus", "httpx", "httpcore", "aiosqlite", "urllib3", "mqtt"):
         logging.getLogger(noisy).setLevel(max(level, logging.WARNING))
     if level != logging.getLevelName(level_name.upper()):
         logging.getLogger(__name__).warning(

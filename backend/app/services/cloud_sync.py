@@ -106,6 +106,10 @@ class CloudSync:
         # Platform link: read once by start(), or told by set_link() when it changes.
         self._link: LinkState | None = None
         self._link_loaded = False
+        # The link file exists but cannot be read. Nobody unpaired the logger, so what waits for
+        # the platform is kept (not sent, not dropped) until it is repaired, paired or unpaired.
+        self._link_unreadable = False
+        self._kept_open: list[tuple[Origin, float, str]] = []
         self._outbox: Outbox | None = None
         self._open_restored = False
         self._unstored: list[tuple[Origin, float, str]] = []  # closed windows not yet on disk
@@ -137,6 +141,9 @@ class CloudSync:
                 self._log.info("Open platform windows dropped", count=dropped)
         self._link = link
         self._link_loaded = True
+        self._link_unreadable = False
+        if link is None:
+            self._kept_open.clear()
         if link is None or (old is not None and link.apikey != old.apikey):
             # Back to gateway.yaml (or a new key): its log lines name topics again, as before the link.
             self._external_by_topic.clear()
@@ -156,6 +163,7 @@ class CloudSync:
             # Message carries the exception type only, never file content.
             self._log.error("Platform link unreadable; running unpaired", error=str(e))
             self._link = None
+            self._link_unreadable = True
 
     def _target(self) -> MqttTarget:
         """Connection target, enabled flag and timestamp flag. No I/O."""
@@ -408,11 +416,13 @@ class CloudSync:
         box, sent = self._outbox, 0
         topics: set[str] = set()
         while sent < settings.digital_twin_outbox_rate and self._connected and self._client is not None:
-            row = await asyncio.to_thread(box.head)
+            row = await asyncio.to_thread(box.head, self._account() if self._link_unreadable else None)
             if row is None:
                 break
             topic = self._topic_of(row.origin)
             if topic is None:
+                if self._link_unreadable:
+                    break
                 link = self._link
                 dropped = await asyncio.to_thread(
                     box.discard_other_origins, self._account(), link.datalogger_id if link else None
@@ -456,7 +466,7 @@ class CloudSync:
         self._suspect = None
         self._aside_run.clear()
         await asyncio.to_thread(box.delete, row.id)
-        self._log.debug("Twin window", **self._where(topic), end=row.window_end)
+        self._log.debug("Twin window", **self._where(topic, row.origin.device), end=row.window_end)
         return True
 
     async def _put_aside(self, box: Outbox, row: QueuedWindow, error: str) -> None:
@@ -511,6 +521,9 @@ class CloudSync:
         box = await asyncio.to_thread(self._outbox_open)
         for origin, end, body in await asyncio.to_thread(box.take_open):
             topic = self._topic_of(origin)
+            if topic is None and self._link_unreadable:
+                self._kept_open.append((origin, end, body))
+                continue
             if topic is None:
                 self._log.warning("Open window of another link dropped")
                 continue
@@ -519,6 +532,8 @@ class CloudSync:
             self._ensure_window()
             assert self._window is not None
             self._window.restore_open(topic, end, json.loads(body))
+        if self._kept_open:
+            await asyncio.to_thread(box.save_open, self._kept_open)
         queued = box.snapshot.queued
         if queued:
             self._log.info("Windows queued from before the start", count=queued)
@@ -530,11 +545,11 @@ class CloudSync:
             return
         rows = [(self._origin(topic), end, json.dumps(series)) for topic, end, series in self._window.dump_open()]
         if rows:
-            await asyncio.to_thread(self._outbox_open().save_open, rows)
+            await asyncio.to_thread(self._outbox_open().save_open, self._kept_open + rows)
 
     def _watch_growth(self, now: float) -> None:
         """Alarm when the oldest message keeps getting older although there is a connection."""
-        if self._outbox is None or not self._connected:
+        if self._outbox is None or not self._connected or self._link_unreadable:
             self._growth, self._growing = [], False
             return
         if self._growth and now - self._growth[-1][0] < _GROWTH_SAMPLE_S:
@@ -566,9 +581,9 @@ class CloudSync:
             "disk_error": self._outbox.degraded,
         }
 
-    def _where(self, topic: str) -> dict[str, str]:
+    def _where(self, topic: str, device: str | None = None) -> dict[str, str]:
         """Log field naming a route: externalId for a document route, else the topic as before."""
-        external_id = self._external_by_topic.get(topic)
+        external_id = device or self._external_by_topic.get(topic)
         return {"external_id": external_id} if external_id else {"topic": topic}
 
     async def _flush_loop(self) -> None:
@@ -709,6 +724,8 @@ class CloudSync:
             )
             await asyncio.sleep(delay)
 
+            if self.is_healthy:  # a planned restart has connected meanwhile
+                break
             target = self._target()
             if not target.enabled or not target.host:
                 # Switched off or unpaired to a disabled yaml meanwhile: nothing to restore.

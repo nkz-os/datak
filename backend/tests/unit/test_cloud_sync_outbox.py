@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from structlog.testing import capture_logs
 
 from app.config import DeviceRoute, Settings
 from app.core.platform_wire import topic_for
+from app.main import configure_stdlib_logging
 from app.services import cloud_sync as cs
 from app.services import platform_routing as pr
-from app.services.link_store import LinkState
+from app.services.link_store import LINK_FILENAME, LinkState, LinkStore
 from app.services.outbox import Origin
 
 APIKEY = "0123456789abcdef"
@@ -66,6 +70,11 @@ def _after(minute):
 
 def _sent(sync):
     return [(c.args[0].split("/")[2], json.loads(c.args[1])["TimeInstant"]) for c in sync._client.publish.await_args_list]
+
+
+def _sender():
+    """The current connection, in the shape `_sent` reads."""
+    return SimpleNamespace(_client=_Client.last)
 
 
 def _iso(minute):
@@ -310,6 +319,23 @@ async def test_unpairing_or_changing_datalogger_empties_the_queue(sync, document
     assert sync.queue_status()["queued"] == 0
 
 
+@pytest.mark.parametrize("key", [APIKEY, "fedcba9876543210"])
+async def test_sending_the_queue_after_a_restart_never_logs_the_key(sync, document, key):
+    sync.set_link(_link())
+    sync._connected = False
+    await _read_doc(sync, 0)
+    await sync.flush_closed(_after(0))
+    await sync.close()
+    again = _sync()  # before any new reading of that Device
+    again.set_link(_link(apikey=key))
+    again._outbox_open()
+    with capture_logs() as logs:
+        assert await again.flush_closed(_after(0)) == 1
+    await again.close()
+    assert key not in str(logs)
+    assert [e["external_id"] for e in logs if e["event"] == "Twin window"] == ["dev-a"]
+
+
 # --- stopping and starting ------------------------------------------------------------
 
 
@@ -426,6 +452,69 @@ async def test_two_reports_of_one_lost_connection_start_one_reconnect_that_a_sto
     assert loops[0].done()
 
 
+async def _with_an_unreadable_link(settings, document):
+    """A paired logger leaves a queued and an open window; at the next start the link file is damaged."""
+    LinkStore(settings.data_dir).save_link(_link())
+    paired = cs.CloudSync()
+    paired._load_link_once()
+    await _read_doc(paired, 0)
+    await paired.flush_closed(_after(0))
+    await _read_doc(paired, 1)
+    await paired.close()
+    pr.set_engine(None)  # no link, no routing document
+    (settings.data_dir / LINK_FILENAME).write_text("{")
+    s = cs.CloudSync()
+    await s.start()
+    return s
+
+
+async def test_an_unreadable_link_keeps_the_queue_until_it_is_repaired(settings, broker, document):
+    damaged = await _with_an_unreadable_link(settings, document)
+    await _read(damaged, 2, dev="dev-b")  # gateway.yaml goes on meanwhile
+    assert await damaged.flush_closed(_after(2)) == 1
+    assert _sent(_sender()) == [("dev-b", _iso(2))]
+    assert damaged.queue_status()["queued"] == 1
+    await damaged.close()
+
+    LinkStore(settings.data_dir).save_link(_link())
+    repaired = cs.CloudSync()
+    await repaired.start()
+    for _ in range(2):
+        await repaired.flush_closed(_after(2))
+    assert _sent(_sender()) == [("dev-a", _iso(0)), ("dev-a", _iso(1))]
+    await repaired.close()
+
+
+async def test_unpairing_an_unreadable_link_empties_the_queue(settings, broker, document):
+    s = await _with_an_unreadable_link(settings, document)
+    s.set_link(None)
+    await s.flush_closed(_after(2))
+    assert s.queue_status()["queued"] == 0 and _Client.last.publish.await_count == 0
+    await s.close()
+
+
+async def test_the_kept_queue_of_an_unreadable_link_is_no_growth_alarm(settings, broker, document, monkeypatch):
+    s = await _with_an_unreadable_link(settings, document)
+    now = time.time()
+    for minute in range(20):
+        monkeypatch.setattr(cs, "_wall", lambda m=minute: now + m * 60)
+        s._watch_growth(minute * 60.0)
+    assert s.queue_status()["growing"] is False
+    await s.close()
+
+
+async def test_a_reconnection_already_made_by_a_restart_is_not_repeated(settings, broker, monkeypatch):
+    monkeypatch.setattr(cs, "_FIRST_RETRY_S", 0)
+    s = cs.CloudSync()
+    await s.start()
+    s._trigger_reconnect()
+    await s.restart()
+    restarted = _Client.last
+    await s._reconnect_task
+    assert _Client.last is restarted and s.is_healthy
+    await s.close()
+
+
 # --- a queue that grows while connected --------------------------------------------------
 
 
@@ -467,3 +556,15 @@ def test_limits_come_from_the_digital_twin_section_and_are_saved(tmp_path):
     s.save_to_yaml(path)
     again = Settings.from_yaml(path)
     assert (again.digital_twin_outbox_rate, again.digital_twin_outbox_max_days) == (5, 3)
+
+
+def test_the_mqtt_library_never_logs_topics():
+    """At DEBUG it writes every topic it publishes to, and a platform topic carries the key."""
+    root = logging.getLogger()
+    level, handlers = root.level, root.handlers[:]
+    try:
+        configure_stdlib_logging("DEBUG")
+        assert not cs.aiomqtt.client.MQTT_LOGGER.isEnabledFor(logging.DEBUG)
+    finally:
+        root.handlers[:] = handlers
+        root.setLevel(level)

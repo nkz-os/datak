@@ -204,8 +204,15 @@ class Outbox:
             "DELETE FROM queue WHERE id IN (SELECT id FROM queue ORDER BY id LIMIT ?)", (doomed,)
         ).rowcount
 
-    def head(self) -> QueuedWindow | None:
-        """The oldest window still to send."""
+    def head(self, yaml_account: str | None = None) -> QueuedWindow | None:
+        """The oldest window still to send; with `yaml_account`, of that account's gateway.yaml routes only."""
+        if yaml_account is not None:
+            row = self._run(lambda db: db.execute(
+                "SELECT id, account, datalogger, device, topic, window_end, body FROM queue "
+                "WHERE set_aside = 0 AND account = ? AND device IS NULL ORDER BY id LIMIT 1",
+                (yaml_account,),
+            ).fetchone())
+            return QueuedWindow(row[0], Origin(*row[1:5]), row[5], row[6]) if row else None
         row = self._run(lambda db: db.execute(
             "SELECT id, account, datalogger, device, topic, window_end, body FROM queue "
             "WHERE set_aside = 0 ORDER BY id LIMIT 1"
