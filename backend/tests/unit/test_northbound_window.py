@@ -10,6 +10,7 @@ import pytest
 
 from app.config import DeviceRoute
 from app.services import cloud_sync as cs
+from app.services import outbox
 from app.services.northbound_window import WindowAggregator
 
 T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
@@ -166,6 +167,7 @@ def sync(monkeypatch):
     monkeypatch.setattr(cs.settings, "digital_twin_send_timestamp", True)
     monkeypatch.setattr(cs.settings, "digital_twin_publish_interval_s", 60)
     monkeypatch.setattr(cs.settings, "digital_twin_last_value_attributes", ["precipitationAccumulated"])
+    monkeypatch.setattr(outbox, "_wall", lambda: at(0).timestamp())
     s = cs.CloudSync()
     s._connected = True
     s._client = AsyncMock()
@@ -194,7 +196,7 @@ async def test_windowed_readings_are_published_once_per_device_with_window_end(s
     assert sent[TOPIC_R] == {"precipitationAccumulated": 0.2, "TimeInstant": "2026-01-01T12:01:00Z"}
 
 
-async def test_windows_accumulate_while_disconnected_and_are_dropped_if_still_down(sync):
+async def test_windows_accumulate_while_disconnected(sync):
     sync._connected = False
     assert await _send(sync, "airTemperature", 10.0, at(1)) is True
     assert await sync.flush_closed(at(70)) == 0
@@ -215,7 +217,7 @@ async def test_unrouted_readings_are_not_windowed(sync):
     assert await sync.flush_closed(at(70)) == 0
 
 
-async def test_close_drops_open_windows_and_stops_the_flusher(sync):
+async def test_close_empties_the_aggregator_and_stops_the_flusher(sync):
     await _send(sync, "airTemperature", 10.0, at(1))
     assert sync._flush_task is not None
     await sync.close()

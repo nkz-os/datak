@@ -67,6 +67,15 @@ digital_twin:
   # one message per Device every N s (windows aligned to the clock), each value
   # the window mean, TimeInstant = window end. Raw readings stay local.
   publish_interval_s: 60
+  # Windows wait on disk (data_dir/outbox.db) until the broker confirms them, so a
+  # cut loses none. Needs send_timestamp and publish_interval_s > 0.
+  # Messages per second, also the ceiling of live data: with one message per Device
+  # per minute, 2 is enough for about 120 Devices; above that the queue never empties.
+  # Higher values may lose data behind the broker: raise it only as needed.
+  outbox_rate: 2
+  # Whichever limit comes first; past it the oldest windows are dropped.
+  outbox_max_days: 7
+  outbox_max_mb: 100
   # Attributes sent as the window's last value instead of the mean (counters).
   last_value_attributes:
     - precipitationAccumulated

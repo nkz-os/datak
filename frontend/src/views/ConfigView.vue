@@ -146,7 +146,17 @@ function known(map: Record<string, string>, value: string | null | undefined): s
 }
 
 // The MQTT state comes with the status; typed here so the shared store type stays as it is.
-type LinkStatusWithMqtt = PlatformLinkStatus & { mqtt?: { connected: boolean } }
+type LinkStatusWithMqtt = PlatformLinkStatus & {
+  mqtt?: { connected: boolean }
+  queue?: {
+    queued: number
+    oldest_at: string | null
+    undeliverable: number
+    dropped: number
+    growing: boolean
+    disk_error: boolean
+  }
+}
 
 function problemText(reason: string, problem: string | undefined): string {
   if (reason === 'malformed' && problem && MALFORMED_PROBLEM_TEXT[problem]) {
@@ -165,6 +175,26 @@ const mqttText = computed(() => {
   const m = (linkStatus.value as LinkStatusWithMqtt | null)?.mqtt
   if (!m) return ''
   return m.connected ? 'Connected' : 'Not connected, trying again'
+})
+
+// Data not yet confirmed by the platform's broker. While it drains, the values the
+// platform shows as current are as late as the oldest message here.
+const queueText = computed(() => {
+  const q = (linkStatus.value as LinkStatusWithMqtt | null)?.queue
+  if (!q) return ''
+  if (!q.queued) return 'Nothing waiting'
+  return `${q.queued} messages; oldest ${formatTime(q.oldest_at)}. The platform shows late values until they are sent.`
+})
+
+const queueProblems = computed(() => {
+  const q = (linkStatus.value as LinkStatusWithMqtt | null)?.queue
+  if (!q) return []
+  const problems: string[] = []
+  if (q.growing) problems.push('More data is produced than can be sent: the queue keeps growing. Raise outbox_rate in gateway.yaml.')
+  if (q.undeliverable) problems.push(`Messages the platform never accepted, set aside: ${q.undeliverable}.`)
+  if (q.dropped) problems.push(`Messages lost because the queue was full or too old: ${q.dropped}.`)
+  if (q.disk_error) problems.push('The queue cannot be written to disk: a restart would lose it.')
+  return problems
 })
 
 const modeText = computed(() =>
@@ -409,6 +439,11 @@ async function exportConfig() {
           <div v-if="mqttText" class="form-group">
             <label>Messaging connection</label>
             <div>{{ mqttText }}</div>
+          </div>
+          <div v-if="queueText" class="form-group">
+            <label>Data waiting to be sent</label>
+            <div>{{ queueText }}</div>
+            <small v-for="problem in queueProblems" :key="problem" class="help-text">{{ problem }}</small>
           </div>
           <div class="form-group">
             <label>Mode</label>

@@ -19,6 +19,12 @@ from app.models.user import User
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 
 
+@pytest.fixture(autouse=True)
+def _outbox_in_tmp(tmp_path, monkeypatch) -> None:
+    """No test shares, or leaves behind, the queue of windows on disk."""
+    monkeypatch.setattr("app.services.cloud_sync._OUTBOX_FILENAME", str(tmp_path / "outbox.db"))
+
+
 @pytest.fixture(scope="session")
 def event_loop() -> Generator[asyncio.AbstractEventLoop, None, None]:
     """Create an event loop for the test session."""

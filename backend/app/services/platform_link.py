@@ -639,6 +639,7 @@ class PlatformLink:
             "last_poll_at": self._last_poll_at.isoformat() if self._last_poll_at else None,
             "last_error": self._last_error,
             "mqtt": {"connected": bool(cloud_sync.is_healthy)},
+            "queue": cloud_sync.queue_status(),
             "declaration": {
                 "hash": self._declaration_hash,
                 "accepted": self._declaration_hash is not None

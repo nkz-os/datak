@@ -11,6 +11,8 @@ import structlog
 
 from app.config import DeviceRoute
 from app.services import cloud_sync as cs
+from app.services import outbox
+from tests.doubles import QuietMqtt
 
 TOPIC_A = "/0123456789abcdef/dev-a/attrs"
 TOPIC_B = "/0123456789abcdef/dev-b/attrs"
@@ -33,6 +35,12 @@ DEVICES = [
         ],
     ),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _in_january(monkeypatch):
+    """These readings are dated; a queued window is dropped when it is too old."""
+    monkeypatch.setattr(outbox, "_wall", lambda: datetime(2026, 1, 1, tzinfo=UTC).timestamp())
 
 
 @pytest.fixture
@@ -192,7 +200,7 @@ def _apply(engine, doc=None, known=None):
     assert engine.consider(doc, canonical_hash(doc), known or _KNOWN, {}, 0) is None
 
 
-class _FakeClient:
+class _FakeClient(QuietMqtt):
     instances: list = []
 
     def __init__(self, **kwargs):
@@ -353,8 +361,10 @@ async def test_document_route_log_lines_carry_the_external_id_not_the_topic(sync
     )
     with structlog.testing.capture_logs() as logs:
         await sync.flush_closed(datetime(2026, 1, 1, 0, 2, 0, tzinfo=UTC))
-    events = [e for e in logs if e["event"] in ("Twin window", "Twin window not sent")]
-    assert len(events) == 1 and events[0]["external_id"] == "dev-a" and "topic" not in events[0]
+    sent = [e for e in logs if e["event"] == "Twin window"]
+    queued = [e for e in logs if e["event"] == "Twin windows queued: not connected"]
+    assert (len(sent), len(queued)) == ((1, 0) if connected else (0, 1))
+    assert all(e["external_id"] == "dev-a" and "topic" not in e for e in sent)
     assert _APIKEY not in _json.dumps(logs, default=str)
     sync._window.discard_open()
     if sync._flush_task:
@@ -467,7 +477,7 @@ async def test_set_link_with_the_same_apikey_keeps_open_windows(sync, engine, mo
     _stop_flusher(sync)
 
 
-class _Recorder:
+class _Recorder(QuietMqtt):
     """aiomqtt client double that records creation and closing."""
 
     created: list = []
@@ -530,7 +540,7 @@ async def test_reconnect_loop_ends_when_the_target_is_no_longer_enabled(monkeypa
     s._trigger_reconnect()
     s.set_link(None)  # unpaired to a disabled yaml before the first attempt
     await asyncio.wait_for(s._reconnect_task, timeout=5)  # ends, instead of looping for ever
-    assert s._reconnecting is False and _Recorder.created == []
+    assert s._reconnect_task.done() and _Recorder.created == []
 
 
 async def test_reconnect_loop_ends_when_the_host_is_gone(monkeypatch):

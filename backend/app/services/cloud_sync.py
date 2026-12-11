@@ -3,24 +3,40 @@
 Northbound FIWARE IoT Agent JSON integration: collects local sensor
 readings and publishes them to a remote MQTT broker using the standard
 FIWARE topic format (/<apikey>/<device_id>/attrs).
+
+Delivery of windows (publish_interval_s > 0, with timestamps): every closed window goes
+to the queue on disk (services/outbox.py) and leaves it when the broker confirms it
+(QoS 1, one message at a time, oldest first). Oldest first because the platform keeps the
+last message to arrive as the current value: while a queue drains, "now" on the platform
+is late, but it never goes back in time. The confirmation covers the broker, not what is
+behind it; the rate limit is there because what is behind loses messages sent in a burst.
+
+Readings published one by one (no window) are sent once and not kept, and neither are
+windows without a timestamp: sent late, they would be dated on arrival.
 """
 
 import asyncio
 import contextlib
+import hashlib
 import json
+import random
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import aiomqtt
 import structlog
 
 from app.config import get_settings
+from app.core.platform_wire import topic_for
 from app.core.sdm import get_sdm_attribute as _get_sdm_attribute
 from app.db.session import async_session_factory
 from app.models.sensor import Sensor
 from app.services.link_store import LinkState, LinkStore, MqttTarget, effective_mqtt
-from app.services.northbound_window import WindowAggregator
+from app.services.northbound_window import ClosedWindow, WindowAggregator
+from app.services.outbox import Origin, Outbox, QueuedWindow
 from app.services.platform_routing import get_engine
 
 logger = structlog.get_logger()
@@ -29,9 +45,23 @@ settings = get_settings()
 # Maximum reconnect backoff in seconds (caps exponential growth)
 _MAX_BACKOFF = 60
 _BASE_BACKOFF = 5
+_FIRST_RETRY_S = 1.0  # a kicked client is normally welcome at once
+_KEEPALIVE_S = 15  # a connection that died silently is noticed in about this long
+_CONFIRM_TIMEOUT_S = 10.0
+_TICK_S = 1.0  # the send rate is per tick
+# Failures of one message, on a connection that answered just before, until it is set aside.
+_MAX_FAILURES = 3
+_MAX_ASIDE_RUN = 3
+# The queue is said to grow when its oldest message got older over this long, connected.
+_GROWTH_WINDOW_S = 300.0
+_GROWTH_SAMPLE_S = 30.0
+_OUTBOX_FILENAME = "outbox.db"
 # Seconds a window stays open past its end, so readings polled right at the
 # boundary still land in it.
 _WINDOW_GRACE_S = 3.0
+
+
+_wall = time.time
 
 
 @dataclass(frozen=True)
@@ -55,7 +85,7 @@ class CloudSync:
     Northbound service for Digital Twin integration via MQTT.
 
     Thread-safety: all public methods are coroutine-safe. Reconnection
-    is serialized via an asyncio.Lock to prevent concurrent stop/start
+    is serialized (one task, one lifecycle lock) to prevent concurrent stop/start
     races when multiple publish errors arrive simultaneously.
     """
 
@@ -63,8 +93,6 @@ class CloudSync:
         self._log = logger.bind(component="cloud_sync")
         self._client: aiomqtt.Client | None = None
         self._connected = False
-        self._reconnecting = False
-        self._reconnect_lock = asyncio.Lock()
         # Serialises restart(): two overlapping stop/start pairs could leak a client.
         self._lifecycle_lock = asyncio.Lock()
         self._reconnect_attempts = 0
@@ -78,6 +106,23 @@ class CloudSync:
         # Platform link: read once by start(), or told by set_link() when it changes.
         self._link: LinkState | None = None
         self._link_loaded = False
+        # The link file exists but cannot be read. Nobody unpaired the logger, so what waits for
+        # the platform is kept (not sent, not dropped) until it is repaired, paired or unpaired.
+        self._link_unreadable = False
+        self._kept_open: list[tuple[Origin, float, str]] = []
+        self._outbox: Outbox | None = None
+        self._open_restored = False
+        self._unstored: list[tuple[Origin, float, str]] = []  # closed windows not yet on disk
+        self._storing: asyncio.Future[None] | None = None
+        self._watch_task: asyncio.Task[None] | None = None
+        self._lost = asyncio.Event()  # set when the current connection is gone
+        # Messages set aside since the last one that arrived. Too many in a row means it is the
+        # connection after all, and they go back.
+        self._aside_run: list[int] = []
+        # The message at the head of the queue that failed last: (row id, failures that count).
+        self._suspect: tuple[int, int] | None = None
+        self._growth: list[tuple[float, float]] = []  # (monotonic, age of the oldest message)
+        self._growing = False
 
     def set_link(self, link: LinkState | None) -> None:
         """Tell the publisher the current link state (None = unpaired).
@@ -96,6 +141,9 @@ class CloudSync:
                 self._log.info("Open platform windows dropped", count=dropped)
         self._link = link
         self._link_loaded = True
+        self._link_unreadable = False
+        if link is None:
+            self._kept_open.clear()
         if link is None or (old is not None and link.apikey != old.apikey):
             # Back to gateway.yaml (or a new key): its log lines name topics again, as before the link.
             self._external_by_topic.clear()
@@ -115,6 +163,7 @@ class CloudSync:
             # Message carries the exception type only, never file content.
             self._log.error("Platform link unreadable; running unpaired", error=str(e))
             self._link = None
+            self._link_unreadable = True
 
     def _target(self) -> MqttTarget:
         """Connection target, enabled flag and timestamp flag. No I/O."""
@@ -132,6 +181,7 @@ class CloudSync:
         if not target.enabled:
             self._log.info("Digital Twin integration disabled")
             return
+        await self._resume_stored()
 
         if not target.host:
             self._log.warning("Digital Twin enabled but no host configured")
@@ -150,11 +200,14 @@ class CloudSync:
                 password=target.password,
                 transport="tcp",
                 timeout=10,
+                keepalive=_KEEPALIVE_S,
                 tls_context=tls_context,
             )
 
             await self._client.__aenter__()
+            self._lost = asyncio.Event()
             self._connected = True
+            self._watch_task = asyncio.create_task(self._watch_connection(self._client))
             self._reconnect_attempts = 0
 
             self._log.info(
@@ -167,6 +220,8 @@ class CloudSync:
         except Exception as e:
             self._log.error("Failed to connect to Digital Twin MQTT", error=str(e))
             self._connected = False
+            self._client = None
+            self._trigger_reconnect()
 
     async def restart(self) -> None:
         """Stop then start, one restart at a time (settings, pairing and reconnect use this)."""
@@ -177,6 +232,12 @@ class CloudSync:
     async def stop(self) -> None:
         """Disconnect from the remote MQTT broker."""
         self._connected = False
+        self._lost.set()
+        if self._watch_task is not None:
+            self._watch_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._watch_task
+            self._watch_task = None
         if self._client:
             with contextlib.suppress(Exception):
                 await self._client.__aexit__(None, None, None)
@@ -197,7 +258,8 @@ class CloudSync:
 
         With ``publish_interval_s`` > 0 the reading is added to its window and
         published later with the rest of its Device (see northbound_window);
-        True then means "accounted", not "sent".
+        True then means "accounted", not "sent". Windows accumulate, and are
+        queued when they close, with or without a connection.
 
         Returns False (without blocking) if the client is disconnected
         or reconnecting — the reconnect loop will restore service.
@@ -232,8 +294,6 @@ class CloudSync:
             return False
 
         interval = route.window_s or settings.digital_twin_publish_interval_s
-        # Windows keep accumulating while disconnected; what cannot be sent at
-        # the window end is dropped there (raw readings stay local).
         if interval <= 0 and (not self._connected or self._client is None):
             return False
 
@@ -275,53 +335,295 @@ class CloudSync:
             self._flush_task = asyncio.create_task(self._flush_loop())
 
     async def flush_closed(self, now: datetime | None = None) -> int:
-        """Publish every closed window. Returns how many messages were sent."""
-        if self._window is None:
-            return 0
-        now = now or datetime.now(UTC)
+        """Store every closed window and send what the rate allows. Returns how many were sent."""
         sent = 0
-        send_timestamp = self._target().send_timestamp
-        for window in self._window.pop_closed(now, grace_s=_WINDOW_GRACE_S):
-            body: dict[str, Any] = dict(window.values)
-            if send_timestamp:
-                body["TimeInstant"] = _iso_utc(window.end)
-            if await self._publish(window.topic, body):
+        if self._window is not None:
+            now = now or datetime.now(UTC)
+            closed = self._window.pop_closed(now, grace_s=_WINDOW_GRACE_S)
+            if self._target().send_timestamp:
+                await self._store(closed)
+            else:
+                sent = await self._send_unstored(closed)
+            if self._window.late_dropped:
+                self._log.warning("Late readings dropped", count=self._window.late_dropped)
+                self._window.late_dropped = 0
+        return sent + await self._send_queued()
+
+    async def _send_unstored(self, closed: list[ClosedWindow]) -> int:
+        """Windows without a timestamp: now or never."""
+        sent = 0
+        for window in closed:
+            if await self._publish(window.topic, dict(window.values)):
                 sent += 1
-                self._log.debug("Twin window", **self._where(window.topic), end=body.get("TimeInstant"),
-                                keys=len(window.values))
+                self._log.debug("Twin window", **self._where(window.topic), end=None, keys=len(window.values))
             else:
                 self._log.warning("Twin window not sent", **self._where(window.topic),
                                   window_end=_iso_utc(window.end), keys=len(window.values))
-        if self._window.late_dropped:
-            self._log.warning("Late readings dropped", count=self._window.late_dropped)
-            self._window.late_dropped = 0
         return sent
 
-    def _where(self, topic: str) -> dict[str, str]:
+    # -- the queue on disk -----------------------------------------------------------
+
+    def _outbox_open(self) -> Outbox:
+        if self._outbox is None:
+            self._outbox = Outbox(
+                Path(settings.data_dir) / _OUTBOX_FILENAME,
+                max_days=settings.digital_twin_outbox_max_days,
+                max_bytes=settings.digital_twin_outbox_max_mb * 1024 * 1024,
+            )
+        return self._outbox
+
+    def _account(self) -> str:
+        """Fingerprint of the broker account windows are meant for."""
+        target = self._target()
+        return hashlib.sha256(f"{target.host}|{target.port}|{target.username}".encode()).hexdigest()[:16]
+
+    def _origin(self, topic: str) -> Origin:
+        device = self._external_by_topic.get(topic)
+        if device is not None and self._link is not None:
+            return Origin(self._account(), self._link.datalogger_id, device, None)
+        return Origin(self._account(), None, None, topic)
+
+    def _topic_of(self, origin: Origin) -> str | None:
+        """The topic to send it on; None when it belongs to another account or datalogger."""
+        if origin.account != self._account():
+            return None
+        if origin.device is None:
+            return origin.topic
+        if self._link is None or origin.datalogger != self._link.datalogger_id:
+            return None
+        return topic_for(self._link.apikey, origin.device)
+
+    async def _store(self, closed: list[ClosedWindow]) -> None:
+        self._unstored += [
+            (self._origin(w.topic), w.end.timestamp(),
+             json.dumps({**w.values, "TimeInstant": _iso_utc(w.end)}))
+            for w in closed
+        ]
+        if not self._unstored:
+            return
+        rows = list(self._unstored)
+        # Out of the aggregator and not yet on disk: a cancelled flusher must not lose them.
+        self._storing = asyncio.ensure_future(asyncio.to_thread(self._outbox_open().put, rows))
+        await asyncio.shield(self._storing)
+        del self._unstored[: len(rows)]  # on failure they stay, for the next round
+        if not self._connected:
+            self._log.warning("Twin windows queued: not connected", count=len(rows))
+
+    async def _send_queued(self) -> int:
+        """Send from the head of the queue, up to the rate. Returns how many were confirmed."""
+        if self._outbox is None:
+            return 0
+        box, sent = self._outbox, 0
+        topics: set[str] = set()
+        while sent < settings.digital_twin_outbox_rate and self._connected and self._client is not None:
+            row = await asyncio.to_thread(box.head, self._account() if self._link_unreadable else None)
+            if row is None:
+                break
+            topic = self._topic_of(row.origin)
+            if topic is None:
+                if self._link_unreadable:
+                    break
+                link = self._link
+                dropped = await asyncio.to_thread(
+                    box.discard_other_origins, self._account(), link.datalogger_id if link else None
+                )
+                self._log.warning("Queued windows of another link dropped", count=dropped)
+                continue
+            if topic in topics:
+                break  # at most one message per Device per tick, so they cannot overtake each other
+            if not await self._deliver(box, row, topic):
+                break
+            topics.add(topic)
+            sent += 1
+        return sent
+
+    async def _deliver(self, box: Outbox, row: QueuedWindow, topic: str) -> bool:
+        """Send one queued window; delete it once the broker confirmed it."""
+        client = self._client
+        if client is None:  # a restart in the meantime
+            return False
+        suspect = self._suspect is not None and self._suspect[0] == row.id
+        try:
+            if suspect:
+                # It failed before. Is it the message or the connection? Ask for an answer first.
+                await self._unless_lost(client.unsubscribe("datak/alive", timeout=_CONFIRM_TIMEOUT_S))
+        except Exception as e:
+            self._connection_failed(client, e)
+            return False
+        try:
+            await self._unless_lost(client.publish(topic, row.body, qos=1, timeout=_CONFIRM_TIMEOUT_S))
+        except ValueError as e:  # the MQTT library itself refuses the message
+            await self._put_aside(box, row, str(e))
+            return False
+        except Exception as e:
+            if client is self._client:  # not a restart of ours in the middle
+                failures = self._suspect[1] + 1 if suspect and self._suspect is not None else 0
+                self._suspect = (row.id, failures)
+                if failures >= _MAX_FAILURES:
+                    await self._put_aside(box, row, str(e))
+            self._connection_failed(client, e)
+            return False
+        self._suspect = None
+        self._aside_run.clear()
+        await asyncio.to_thread(box.delete, row.id)
+        self._log.debug("Twin window", **self._where(topic, row.origin.device), end=row.window_end)
+        return True
+
+    async def _put_aside(self, box: Outbox, row: QueuedWindow, error: str) -> None:
+        self._suspect = None
+        self._aside_run.append(row.id)
+        if len(self._aside_run) >= _MAX_ASIDE_RUN:
+            await asyncio.to_thread(box.set_aside, self._aside_run, False)
+            self._log.error("No message gets through: the connection is at fault, not the messages",
+                            put_back=len(self._aside_run), error=error)
+            self._aside_run = []
+            return
+        await asyncio.to_thread(box.set_aside, [row.id])
+        self._log.error("Window set aside: the broker never accepts it", device=row.origin.device,
+                        window_end=row.window_end, size=len(row.body), error=error)
+
+    async def _unless_lost(self, call: Any) -> None:
+        """Await `call`, giving up as soon as the connection is lost."""
+        work = asyncio.ensure_future(call)
+        lost = asyncio.ensure_future(self._lost.wait())
+        try:
+            await asyncio.wait({work, lost}, return_when=asyncio.FIRST_COMPLETED)
+            if not work.done():
+                raise aiomqtt.MqttError("Connection lost")
+            await work
+        finally:
+            lost.cancel()
+            if not work.done():
+                work.cancel()
+
+    def _connection_failed(self, client: aiomqtt.Client, error: Exception) -> None:
+        if client is not self._client:
+            return  # an old connection: whoever replaced it is already at work
+        if self._connected:
+            self._log.error("Cloud connection lost", error=str(error))
+        self._connected = False
+        self._lost.set()
+        self._trigger_reconnect()
+
+    async def _watch_connection(self, client: aiomqtt.Client) -> None:
+        """Notice a lost connection at once, not at the next publication."""
+        try:
+            async for _ in client.messages:
+                pass
+        except aiomqtt.MqttError as e:
+            self._connection_failed(client, e)
+
+    async def _resume_stored(self) -> None:
+        """Once per process: take up the windows left by the previous run."""
+        if self._open_restored:
+            return
+        self._open_restored = True
+        box = await asyncio.to_thread(self._outbox_open)
+        for origin, end, body in await asyncio.to_thread(box.take_open):
+            topic = self._topic_of(origin)
+            if topic is None and self._link_unreadable:
+                self._kept_open.append((origin, end, body))
+                continue
+            if topic is None:
+                self._log.warning("Open window of another link dropped")
+                continue
+            if origin.device is not None:
+                self._external_by_topic[topic] = origin.device
+            self._ensure_window()
+            assert self._window is not None
+            self._window.restore_open(topic, end, json.loads(body))
+        if self._kept_open:
+            await asyncio.to_thread(box.save_open, self._kept_open)
+        queued = box.snapshot.queued
+        if queued:
+            self._log.info("Windows queued from before the start", count=queued)
+            self._ensure_window()  # its loop also sends the queue
+
+    async def _store_open(self) -> None:
+        """Ordered stop: keep the windows still open for the next start."""
+        if self._window is None or not self._target().send_timestamp:
+            return
+        rows = [(self._origin(topic), end, json.dumps(series)) for topic, end, series in self._window.dump_open()]
+        if rows:
+            await asyncio.to_thread(self._outbox_open().save_open, self._kept_open + rows)
+
+    def _watch_growth(self, now: float) -> None:
+        """Alarm when the oldest message keeps getting older although there is a connection."""
+        if self._outbox is None or not self._connected or self._link_unreadable:
+            self._growth, self._growing = [], False
+            return
+        if self._growth and now - self._growth[-1][0] < _GROWTH_SAMPLE_S:
+            return
+        oldest = self._outbox.snapshot.oldest_end
+        self._growth.append((now, _wall() - oldest if oldest is not None else 0.0))
+        while len(self._growth) > 1 and now - self._growth[1][0] >= _GROWTH_WINDOW_S:
+            self._growth.pop(0)
+        since, age = self._growth[0]
+        growing = now - since >= _GROWTH_WINDOW_S and self._growth[-1][1] > age + _GROWTH_SAMPLE_S
+        if growing and not self._growing:
+            self._log.error("The queue grows while connected: more messages than the send rate allows",
+                            rate=settings.digital_twin_outbox_rate)
+        self._growing = growing
+
+    def queue_status(self) -> dict[str, Any]:
+        """What waits to reach the platform, for the status page."""
+        if self._outbox is None:
+            return {"queued": 0, "oldest_at": None, "undeliverable": 0, "dropped": 0,
+                    "growing": False, "disk_error": False}
+        stats = self._outbox.snapshot
+        return {
+            "queued": stats.queued,
+            "oldest_at": datetime.fromtimestamp(stats.oldest_end, UTC).isoformat()
+            if stats.oldest_end is not None else None,
+            "undeliverable": stats.undeliverable,
+            "dropped": self._outbox.dropped,
+            "growing": self._growing,
+            "disk_error": self._outbox.degraded,
+        }
+
+    def _where(self, topic: str, device: str | None = None) -> dict[str, str]:
         """Log field naming a route: externalId for a document route, else the topic as before."""
-        external_id = self._external_by_topic.get(topic)
+        external_id = device or self._external_by_topic.get(topic)
         return {"external_id": external_id} if external_id else {"topic": topic}
 
     async def _flush_loop(self) -> None:
         while True:
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(_TICK_S)
             try:
                 await self.flush_closed()
+                self._watch_growth(time.monotonic())
             except Exception as e:  # never let the loop die silently
                 self._log.exception("Window flush failed", error=str(e))
 
     async def close(self) -> None:
-        """Shutdown: stop the window flusher (open windows are dropped) and disconnect."""
+        """Shutdown: stop the window flusher, keep the open windows for the next start, disconnect."""
+        if self._reconnect_task is not None:
+            self._reconnect_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reconnect_task
+            self._reconnect_task = None
         if self._flush_task is not None:
             self._flush_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._flush_task
             self._flush_task = None
+        if self._storing is not None:
+            stored = (await asyncio.gather(self._storing, return_exceptions=True))[0]
+            if stored is None:
+                self._unstored.clear()
+            self._storing = None
+        try:
+            if self._unstored:
+                await asyncio.to_thread(self._outbox_open().put, self._unstored)
+            await self._store_open()
+        except Exception as e:  # the disk must not keep the rest of the stop from happening
+            self._log.error("Windows not kept at shutdown", error=str(e))
         if self._window is not None:
-            dropped = self._window.discard_open()
-            if dropped:
-                self._log.info("Open windows dropped at shutdown", count=dropped)
+            self._window.discard_open()
         await self.stop()
+        if self._outbox is not None:
+            self._outbox.close()
+            self._outbox = None
 
     def _resolve_route(
         self, sensor_name: str, entity_id: str | None, attribute: str
@@ -388,8 +690,7 @@ class CloudSync:
     def retry_if_down(self) -> None:
         """Start the reconnect loop when the target is enabled and not connected.
 
-        Used by the platform link after it restarts the publisher; the unpaired boot path
-        never calls it (a failed boot connect is not retried, as before the link).
+        Used after the publisher is restarted. A failed connection already starts it.
         """
         target = self._target()
         if target.enabled and target.host and not self.is_healthy:
@@ -397,10 +698,8 @@ class CloudSync:
 
     def _trigger_reconnect(self) -> None:
         """Schedule a reconnection attempt if one isn't already running."""
-        if not self._reconnecting:
-            task = asyncio.create_task(self._reconnect_loop())
-            # Store reference to prevent GC
-            self._reconnect_task = task
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = asyncio.create_task(self._reconnect_loop())
 
 
     async def _reconnect_loop(self) -> None:
@@ -408,41 +707,39 @@ class CloudSync:
         Single serialized reconnection loop with capped exponential backoff.
 
         Retries indefinitely — an edge gateway must recover autonomously.
-        The lock guarantees only one reconnect loop runs at a time.
+        ``_trigger_reconnect`` never starts a second one while this runs.
         """
-        async with self._reconnect_lock:
-            if self._reconnecting:
-                return  # another coroutine already handling it
-            self._reconnecting = True
+        while True:
+            self._reconnect_attempts += 1
+            if self._reconnect_attempts == 1:
+                # Jitter: a broker restart disconnects every logger at the same time.
+                delay = min(_FIRST_RETRY_S, _BASE_BACKOFF) * (1 + random.random())
+            else:
+                delay = min(_BASE_BACKOFF * (2 ** (self._reconnect_attempts - 2)), _MAX_BACKOFF)
 
-        try:
-            while True:
-                self._reconnect_attempts += 1
-                delay = min(_BASE_BACKOFF * (2 ** (self._reconnect_attempts - 1)), _MAX_BACKOFF)
+            self._log.info(
+                "Reconnect scheduled",
+                attempt=self._reconnect_attempts,
+                delay_s=delay,
+            )
+            await asyncio.sleep(delay)
 
+            if self.is_healthy:  # a planned restart has connected meanwhile
+                break
+            target = self._target()
+            if not target.enabled or not target.host:
+                # Switched off or unpaired to a disabled yaml meanwhile: nothing to restore.
+                self._log.info("Reconnect abandoned: publisher disabled or no host")
+                break
+
+            await self.restart()
+
+            if self._connected:
                 self._log.info(
-                    "Reconnect scheduled",
+                    "Reconnected successfully",
                     attempt=self._reconnect_attempts,
-                    delay_s=delay,
                 )
-                await asyncio.sleep(delay)
-
-                target = self._target()
-                if not target.enabled or not target.host:
-                    # Switched off or unpaired to a disabled yaml meanwhile: nothing to restore.
-                    self._log.info("Reconnect abandoned: publisher disabled or no host")
-                    break
-
-                await self.restart()
-
-                if self._connected:
-                    self._log.info(
-                        "Reconnected successfully",
-                        attempt=self._reconnect_attempts,
-                    )
-                    break
-        finally:
-            self._reconnecting = False
+                break
 
     async def generate_device_profile(self) -> dict[str, Any]:
         """Generate a device profile JSON for the Nekazari SDM Integration.
