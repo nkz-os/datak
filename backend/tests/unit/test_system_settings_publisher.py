@@ -11,9 +11,10 @@ from app.api.routes import config as config_module
 from app.config import Settings
 from app.services import cloud_sync as cs
 from app.services.link_store import LinkState
+from tests.doubles import QuietMqtt
 
 
-class FakeMqtt:
+class FakeMqtt(QuietMqtt):
     instances: list[FakeMqtt] = []
 
     def __init__(self, **kwargs: Any) -> None:
@@ -104,7 +105,7 @@ async def test_save_on_a_paired_logger_that_cannot_connect_retries(world, monkey
     world._reconnect_task.cancel()
 
 
-async def test_save_on_an_unpaired_logger_that_cannot_connect_does_not_retry(world, monkeypatch):
+async def test_save_on_an_unpaired_logger_that_cannot_connect_keeps_trying(world, monkeypatch):
     class Refusing(FakeMqtt):
         async def __aenter__(self) -> FakeMqtt:
             raise OSError("refused")
@@ -112,7 +113,8 @@ async def test_save_on_an_unpaired_logger_that_cannot_connect_does_not_retry(wor
     monkeypatch.setattr(cs.aiomqtt, "Client", Refusing)
     world.set_link(None)
     await config_module.update_system_config(_body(True), None)  # type: ignore[arg-type]
-    assert not world.is_healthy and world._reconnect_task is None  # as on main
+    assert not world.is_healthy and not world._reconnect_task.done()
+    await world.close()
 
 
 def test_has_link_is_public_state(world):

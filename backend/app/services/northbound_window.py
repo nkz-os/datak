@@ -21,8 +21,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 
 @dataclass
@@ -144,6 +145,19 @@ class WindowAggregator:
         for k in doomed:
             del self._open[k]
         return len(doomed)
+
+    def dump_open(self) -> list[tuple[str, float, dict[str, Any]]]:
+        """The open windows as plain data: (topic, window end, series by key)."""
+        return [
+            (topic, end, {key: asdict(s) for key, s in series.items()})
+            for (topic, end), series in self._open.items()
+        ]
+
+    def restore_open(self, topic: str, end: float, series: Mapping[str, Mapping[str, Any]]) -> None:
+        """Put back a window from `dump_open`; its readings go on accumulating."""
+        window = self._open.setdefault((topic, end), {})
+        for key, values in series.items():
+            window.setdefault(key, _Series(**values))
 
     def discard_open(self) -> int:
         """Drop the windows still open (shutdown). Returns how many were dropped."""

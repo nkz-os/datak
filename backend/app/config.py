@@ -95,6 +95,11 @@ class Settings(BaseSettings):
     # SDM attributes (or platform keys) sent as the window's last value instead of
     # the mean: running counters, where a mean across a rollover is meaningless.
     digital_twin_last_value_attributes: list[str] = []
+    # Windows waiting to be confirmed by the broker (kept on disk, see services/outbox.py).
+    # The rate, in messages per second, is also the ceiling of live data.
+    digital_twin_outbox_rate: int = Field(default=2, ge=1, le=50)
+    digital_twin_outbox_max_days: int = Field(default=7, ge=1, le=365)
+    digital_twin_outbox_max_mb: int = Field(default=100, ge=1)
 
     # Security
     production: bool = False  # when True, reject insecure default secrets at startup
@@ -250,6 +255,9 @@ class Settings(BaseSettings):
                 "send_timestamp": self.digital_twin_send_timestamp,
                 "publish_interval_s": self.digital_twin_publish_interval_s,
                 "last_value_attributes": list(self.digital_twin_last_value_attributes),
+                "outbox_rate": self.digital_twin_outbox_rate,
+                "outbox_max_days": self.digital_twin_outbox_max_days,
+                "outbox_max_mb": self.digital_twin_outbox_max_mb,
             },
             "security": {
                 "jwt_secret": None,  # secret: set via DATAK_JWT_SECRET

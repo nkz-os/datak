@@ -25,6 +25,7 @@ from app.services import platform_routing as pr
 from app.services.declaration import build_declaration
 from app.services.link_store import LinkState, LinkStore
 from app.services.platform_client import PlatformError
+from tests.doubles import QuietMqtt
 
 G = json.loads((Path(__file__).parents[1] / "data" / "platform_link_golden.json").read_text())
 APIKEY = G["topic"]["apikey"]
@@ -100,6 +101,9 @@ class FakeSync:
     def set_link(self, link: LinkState | None) -> None:
         self.links.append(link)
         self.has_link = link is not None
+
+    def queue_status(self) -> dict[str, Any]:
+        return {"queued": 3}
 
     async def stop(self) -> None:
         pass
@@ -414,7 +418,7 @@ async def test_repair_as_the_same_datalogger_does_not_touch_the_document(env, mo
 # --- publisher health ---------------------------------------------------------
 
 
-class RefusingMqtt:
+class RefusingMqtt(QuietMqtt):
     """Refuses the first connections, then accepts."""
 
     refusals = 1
@@ -452,31 +456,27 @@ async def test_pairing_with_a_refused_broker_is_retried_and_visible(env, real_sy
     assert env.link.status()["mqtt"] == {"connected": True}
 
 
-async def test_start_when_paired_retries_a_failed_boot_connect(env, real_sync):
-    await _pair(env)
-    await asyncio.wait_for(real_sync._reconnect_task, timeout=5)
-    await real_sync.stop()
-    real_sync._reconnect_task = None
+@pytest.mark.parametrize("paired", [True, False])
+async def test_a_failed_boot_connection_is_retried(env, real_sync, monkeypatch, paired):
+    """Paired or not: after a power cut the network may come up later than the logger."""
+    if paired:
+        await _pair(env)
+        await asyncio.wait_for(real_sync._reconnect_task, timeout=5)
+        await real_sync.stop()
+        real_sync._reconnect_task = None
+    else:
+        monkeypatch.setattr(env.settings, "digital_twin_enabled", True)
+        monkeypatch.setattr(env.settings, "digital_twin_host", "broker.example")
     RefusingMqtt.refusals = 1
-    await real_sync.start()  # the boot connect of main.py: refused, and not retried by itself
-    assert real_sync._reconnect_task is None
-    restarted = pl.PlatformLink()
-    await restarted.start()
-    await restarted.stop()
-    assert real_sync._reconnect_task is not None
-    await asyncio.wait_for(real_sync._reconnect_task, timeout=5)
-    assert restarted.status()["mqtt"] == {"connected": True}
-
-
-async def test_unpaired_boot_with_a_refused_connection_is_not_retried(env, real_sync, monkeypatch):
-    monkeypatch.setattr(env.settings, "digital_twin_enabled", True)
-    monkeypatch.setattr(env.settings, "digital_twin_host", "broker.example")
     await real_sync.start()  # refused
-    unpaired = pl.PlatformLink()
-    await unpaired.start()
-    await unpaired.stop()
-    assert real_sync._reconnect_task is None and not real_sync.is_healthy
-    assert unpaired.status()["mqtt"] == {"connected": False}
+    assert not real_sync.is_healthy
+    await asyncio.wait_for(real_sync._reconnect_task, timeout=5)
+    assert real_sync.is_healthy
+    await real_sync.close()
+
+
+async def test_status_reports_what_waits_to_be_sent(env):
+    assert env.link.status()["queue"] == {"queued": 3}
 
 
 async def test_status_reports_the_publisher_state(env):
@@ -968,7 +968,7 @@ async def test_a_declaration_that_cannot_be_built_is_not_a_platform_rejection(en
     assert status["last_error"] == "declaration_unavailable"
 
 
-class _AcceptingMqtt:
+class _AcceptingMqtt(QuietMqtt):
     published: list = []
 
     def __init__(self, **kwargs: Any) -> None:
@@ -980,7 +980,7 @@ class _AcceptingMqtt:
     async def __aexit__(self, *exc: object) -> None:
         return None
 
-    async def publish(self, topic: str, payload: str) -> None:
+    async def publish(self, topic: str, payload: str, **_kw: Any) -> None:
         _AcceptingMqtt.published.append((topic, payload))
 
 

@@ -57,6 +57,9 @@ def platform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     class Sync:
         is_healthy = True
 
+        def queue_status(self) -> dict:
+            return {"queued": 0}
+
         def retry_if_down(self) -> None:
             pass
 

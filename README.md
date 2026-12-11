@@ -221,6 +221,16 @@ Restart DaTaK after changing the config:
 cd docker && docker compose restart backend
 ```
 
+### When the connection is lost
+
+Measurements sent in windows (`publish_interval_s` > 0 with `send_timestamp: true`) are kept on disk until the platform's broker confirms them, and are sent oldest first when the connection returns. A power cut loses at most the window in progress.
+
+- **Rate.** `outbox_rate` (2 messages per second by default) is also the limit for live data: with one message per Device per minute that is about 120 Devices. With more, the queue never empties and the logger raises an alarm.
+- **Late values.** While a long queue drains, the platform shows past values as current. A day offline with 11 Devices takes about two and a half hours.
+- **Limits.** 7 days or 100 MB (`outbox_max_days`, `outbox_max_mb`); the oldest data goes first.
+
+The *Platform link* card in the Configuration page shows how much is waiting.
+
 ### Smart Auto-SDM Mapping
 
 DaTaK automatically maps sensor names to FIWARE Smart Data Model (SDM) attributes:
