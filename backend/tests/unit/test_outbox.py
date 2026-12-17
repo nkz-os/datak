@@ -177,3 +177,49 @@ def test_what_was_set_aside_can_go_back_to_its_place(box):
     box.set_aside([first])
     box.set_aside([first], False)
     assert box.head().id == first
+
+
+def test_routes_left_out_do_not_hide_the_oldest(box):
+    now = time.time()
+    _put(box, 2, start=now)
+    _put(box, 2, origin=YAML, start=now + 10)
+    assert box.head(skip={PLATFORM}).window_end == now + 10
+    assert box.snapshot.oldest_end == now  # what waits longest, sendable or not
+    assert box.head(skip={YAML}).window_end == now
+    assert box.head(skip={PLATFORM, YAML}) is None
+    assert box.snapshot.oldest_end == now
+    assert box.head("acc-1", skip={YAML}) is None
+    assert box.head(skip={Origin("acc-1", "dl-1", f"dev-{i}", None) for i in range(3000)}).window_end == now
+
+
+def test_a_long_backlog_left_out_is_not_gone_through(box):
+    """A Device nobody receives can keep a week of windows; the others are asked for every second."""
+    _put(box, 5000, start=time.time())
+    _put(box, 1, origin=YAML, start=time.time())
+    steps = []
+    box._db.set_progress_handler(lambda: steps.append(1) and None, 100)  # every 100 instructions
+    assert box.head(skip={PLATFORM}).origin == YAML
+    assert box.head(skip={PLATFORM, YAML}) is None
+    assert box.head().origin == PLATFORM
+    assert len(steps) < 20
+
+
+def test_routes_left_out_survive_a_restart_and_a_put_back(tmp_path):
+    box = Outbox(tmp_path / "outbox.db")
+    _put(box, 1)
+    _put(box, 1, origin=YAML)
+    box = Outbox(tmp_path / "outbox.db")
+    row = box.head(skip={PLATFORM})
+    assert row.origin == YAML
+    box.set_aside([row.id])
+    assert box.head(skip={PLATFORM}) is None
+    box.set_aside([row.id], False)
+    assert box.head(skip={PLATFORM}).id == row.id
+
+
+def test_a_queue_of_the_previous_version_is_used_as_it_is(tmp_path):
+    path = tmp_path / "outbox.db"
+    _put(Outbox(path), 2)
+    with sqlite3.connect(path) as db:
+        db.execute("DROP INDEX queue_route")
+    assert len(_drain(Outbox(path))) == 2

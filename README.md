@@ -223,11 +223,12 @@ cd docker && docker compose restart backend
 
 ### When the connection is lost
 
-Measurements sent in windows (`publish_interval_s` > 0 with `send_timestamp: true`) are kept on disk until the platform's broker confirms them, and are sent oldest first when the connection returns. A power cut loses at most the window in progress.
+Measurements sent in windows (`publish_interval_s` > 0 with `send_timestamp: true`) are kept on disk until the platform's broker confirms them, and are sent oldest first, Device by Device in turns, when the connection returns. A power cut loses at most the window in progress.
 
 - **Rate.** `outbox_rate` (2 messages per second by default) is also the limit for live data: with one message per Device per minute that is about 120 Devices. With more, the queue never empties and the logger raises an alarm.
 - **Late values.** While a long queue drains, the platform shows past values as current. A day offline with 11 Devices takes about two and a half hours.
 - **Limits.** 7 days or 100 MB (`outbox_max_days`, `outbox_max_mb`); the oldest data goes first.
+- **Nobody receiving.** A broker confirms a message even when nothing is subscribed to its topic, and then drops it. With MQTT 5 it says so: the logger keeps those windows, says so in its log, tries that Device again every 5 to 60 seconds, and goes on with the others. The same goes for a topic the account may not publish to. It cannot tell when another client is subscribed to the same topic, or with a broker that only speaks MQTT 3.1.1; that broker must refuse MQTT 5 as the standard says, not just hang up.
 
 The *Platform link* card in the Configuration page shows how much is waiting.
 

@@ -17,8 +17,10 @@ from app.api.routes import platform_link as route_module
 from app.config import Settings
 from app.core.security import create_access_token, hash_password
 from app.models.user import User
+from app.services import cloud_sync as cs
 from app.services import platform_link as pl
 from app.services import platform_routing as pr
+from app.services.outbox import Outbox
 from app.services.platform_client import PlatformError
 
 CREDENTIAL = "nkz_dl_SECRETSECRET"
@@ -127,6 +129,19 @@ async def test_any_logged_in_user_reads_the_status(
     response = await async_client.get("/api/platform-link", headers=operator_token)
     assert response.status_code == 200
     assert response.json()["paired"] is False and response.json()["routing"]["mode"] == "gateway_yaml"
+
+
+async def test_the_status_says_that_nobody_receives_the_data(
+    async_client: AsyncClient, operator_token: dict[str, str], platform: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path  # noqa: ARG001
+) -> None:
+    sync = cs.CloudSync()
+    sync._outbox = Outbox(tmp_path / "outbox.db")
+    sync._connected = True
+    sync._held.hold("/key/dev-a/attrs", False, 0.0, 0.0)
+    sync._held.hold("/key/dev-b/attrs", True, 0.0, 0.0)
+    monkeypatch.setattr(pl.cloud_sync, "queue_status", sync.queue_status)
+    queue = (await async_client.get("/api/platform-link", headers=operator_token)).json()["queue"]
+    assert (queue["unheard"], queue["unheard_since"], queue["refused"]) == (1, "1970-01-01T00:00:00+00:00", 1)
 
 
 async def test_pair_then_status_then_unpair(

@@ -442,7 +442,7 @@ def real_sync(env, monkeypatch):
     RefusingMqtt.refusals, RefusingMqtt.instances = 1, []
     monkeypatch.setattr(cs, "settings", env.settings)
     monkeypatch.setattr(cs, "_BASE_BACKOFF", 0)
-    monkeypatch.setattr(cs.aiomqtt, "Client", RefusingMqtt)
+    monkeypatch.setattr(cs, "ConfirmedClient", RefusingMqtt)
     sync = cs.CloudSync()
     monkeypatch.setattr(pl, "cloud_sync", sync)
     return sync
@@ -999,7 +999,7 @@ async def test_an_untraversable_data_dir_does_not_stop_an_unpaired_boot(env, mon
         monkeypatch.setattr(env.settings, "digital_twin_port", 1883)
         monkeypatch.setattr(cs, "settings", env.settings)
         _AcceptingMqtt.published = []
-        monkeypatch.setattr(cs.aiomqtt, "Client", _AcceptingMqtt)
+        monkeypatch.setattr(cs, "ConfirmedClient", _AcceptingMqtt)
         real = cs.CloudSync()
         monkeypatch.setattr(pl, "cloud_sync", real)
         await real.start()  # main.py boot order: publisher first, then the link

@@ -291,7 +291,7 @@ async def test_apply_keeps_open_window_of_unchanged_output(sync, engine):
 
 async def test_paired_mqtt_uses_tls_on_any_port(monkeypatch):
     _FakeClient.instances = []
-    monkeypatch.setattr(cs.aiomqtt, "Client", _FakeClient)
+    monkeypatch.setattr(cs, "ConfirmedClient", _FakeClient)
     monkeypatch.setattr(cs.settings, "digital_twin_enabled", False)
     s = cs.CloudSync()
     s.set_link(_link(mqtt_port=1883))
@@ -305,7 +305,7 @@ async def test_paired_mqtt_uses_tls_on_any_port(monkeypatch):
 
 async def test_unpaired_start_is_unchanged_for_a_plain_port(monkeypatch):
     _FakeClient.instances = []
-    monkeypatch.setattr(cs.aiomqtt, "Client", _FakeClient)
+    monkeypatch.setattr(cs, "ConfirmedClient", _FakeClient)
     monkeypatch.setattr(cs.settings, "digital_twin_enabled", True)
     monkeypatch.setattr(cs.settings, "digital_twin_host", "broker.example")
     monkeypatch.setattr(cs.settings, "digital_twin_port", 1883)
@@ -322,7 +322,7 @@ async def test_unpaired_start_is_unchanged_for_a_plain_port(monkeypatch):
 
 async def test_fresh_logger_pairs_applies_and_publishes_dated(monkeypatch, tmp_path):
     _FakeClient.instances = []
-    monkeypatch.setattr(cs.aiomqtt, "Client", _FakeClient)
+    monkeypatch.setattr(cs, "ConfirmedClient", _FakeClient)
     monkeypatch.setattr(cs, "settings", Settings(data_dir=tmp_path))  # no digital_twin section
     LinkStore(tmp_path).save_link(_link())
     e = pr.RoutingEngine(LinkStore(tmp_path), _APIKEY)
@@ -498,7 +498,7 @@ class _Recorder(QuietMqtt):
 
 async def test_overlapping_restarts_never_leave_an_unclosed_client(monkeypatch):
     _Recorder.created = []
-    monkeypatch.setattr(cs.aiomqtt, "Client", _Recorder)
+    monkeypatch.setattr(cs, "ConfirmedClient", _Recorder)
     monkeypatch.setattr(cs.settings, "digital_twin_enabled", True)
     monkeypatch.setattr(cs.settings, "digital_twin_host", "broker.example")
     s = cs.CloudSync()
@@ -514,7 +514,7 @@ async def test_overlapping_restarts_never_leave_an_unclosed_client(monkeypatch):
 async def test_unserialised_stop_start_would_leak(monkeypatch):
     """Negative control: the old pattern, concurrent, leaves clients open."""
     _Recorder.created = []
-    monkeypatch.setattr(cs.aiomqtt, "Client", _Recorder)
+    monkeypatch.setattr(cs, "ConfirmedClient", _Recorder)
     monkeypatch.setattr(cs.settings, "digital_twin_enabled", True)
     monkeypatch.setattr(cs.settings, "digital_twin_host", "broker.example")
     s = cs.CloudSync()
@@ -532,7 +532,7 @@ async def test_unserialised_stop_start_would_leak(monkeypatch):
 async def test_reconnect_loop_ends_when_the_target_is_no_longer_enabled(monkeypatch):
     _Recorder.created = []
     monkeypatch.setattr(cs, "_BASE_BACKOFF", 0)
-    monkeypatch.setattr(cs.aiomqtt, "Client", _Recorder)
+    monkeypatch.setattr(cs, "ConfirmedClient", _Recorder)
     monkeypatch.setattr(cs.settings, "digital_twin_enabled", False)
     monkeypatch.setattr(cs.settings, "digital_twin_host", "broker.example")
     s = cs.CloudSync()

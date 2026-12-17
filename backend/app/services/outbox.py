@@ -20,10 +20,10 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import structlog
 
@@ -43,11 +43,14 @@ CREATE TABLE IF NOT EXISTS queue (
     window_end REAL NOT NULL, body TEXT NOT NULL,
     set_aside INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS queue_route ON queue (set_aside, device, topic);
 CREATE TABLE IF NOT EXISTS open_windows (
     account TEXT NOT NULL, datalogger TEXT, device TEXT, topic TEXT,
     window_end REAL NOT NULL, body TEXT NOT NULL
 );
 """
+# Left to itself SQLite takes the index and sorts the whole queue.
+_IN_ORDER = "NOT INDEXED WHERE set_aside = 0"
 
 
 @dataclass(frozen=True)
@@ -85,8 +88,11 @@ class Outbox:
         self.degraded = False
         self.dropped = 0  # over the limit, since this process started
         self.snapshot = OutboxStats(0, None, 0)  # replaced whole on every change
+        self.origins: frozenset[Origin] = frozenset()  # of every window seen; replaced whole
         self._db = self._open()
         self._run(self._look)
+        self.origins = frozenset(Origin(*row) for row in self._run(
+            lambda db: db.execute("SELECT DISTINCT account, datalogger, device, topic FROM queue").fetchall()))
 
     # -- opening ---------------------------------------------------------------
 
@@ -185,6 +191,8 @@ class Outbox:
             self._look(db)
             return dropped
 
+        if new := {o for o, _, _ in windows} - self.origins:
+            self.origins |= new
         dropped = self._run(work)
         if dropped:
             self.dropped += dropped
@@ -204,22 +212,43 @@ class Outbox:
             "DELETE FROM queue WHERE id IN (SELECT id FROM queue ORDER BY id LIMIT ?)", (doomed,)
         ).rowcount
 
-    def head(self, yaml_account: str | None = None) -> QueuedWindow | None:
-        """The oldest window still to send; with `yaml_account`, of that account's gateway.yaml routes only."""
+    def head(self, yaml_account: str | None = None, skip: Collection[Origin] = ()) -> QueuedWindow | None:
+        """The oldest window still to send, leaving out the routes in `skip`.
+
+        With `yaml_account`, of that account's gateway.yaml routes only.
+        """
+        columns = "id, account, datalogger, device, topic, window_end, body"
+        only, params = "", list[object]()
         if yaml_account is not None:
-            row = self._run(lambda db: db.execute(
-                "SELECT id, account, datalogger, device, topic, window_end, body FROM queue "
-                "WHERE set_aside = 0 AND account = ? AND device IS NULL ORDER BY id LIMIT 1",
-                (yaml_account,),
-            ).fetchone())
-            return QueuedWindow(row[0], Origin(*row[1:5]), row[5], row[6]) if row else None
-        row = self._run(lambda db: db.execute(
-            "SELECT id, account, datalogger, device, topic, window_end, body FROM queue "
-            "WHERE set_aside = 0 ORDER BY id LIMIT 1"
-        ).fetchone())
-        with self._lock:
-            self.snapshot = replace(self.snapshot, oldest_end=row[5] if row else None)
+            only = " AND account = ? AND device IS NULL"
+            params.append(yaml_account)
+
+        def oldest_of(db: sqlite3.Connection, how: str, of: Sequence[object] = ()) -> tuple[Any, ...] | None:
+            row: tuple[Any, ...] | None = db.execute(
+                f"SELECT {columns} FROM queue {how}{only} ORDER BY id LIMIT 1", (*of, *params)
+            ).fetchone()
+            return row
+
+        def work(db: sqlite3.Connection) -> tuple[Any, ...] | None:
+            if not skip:
+                return oldest_of(db, _IN_ORDER)
+            # Route by route through the index: what is left out may be a week long.
+            how = "INDEXED BY queue_route WHERE set_aside = 0 AND device IS ? AND topic IS ?"
+            routes = {(o.device, o.topic) for o in self.origins} - {(o.device, o.topic) for o in skip}
+            found = (oldest_of(db, how, r) for r in routes)
+            return min((row for row in found if row), default=None)
+
+        row = self._run(work)
+        if yaml_account is None:
+            oldest = self._run(self._oldest) if skip else (row[5] if row else None)
+            with self._lock:
+                self.snapshot = replace(self.snapshot, oldest_end=oldest)
         return QueuedWindow(row[0], Origin(*row[1:5]), row[5], row[6]) if row else None
+
+    @staticmethod
+    def _oldest(db: sqlite3.Connection) -> float | None:
+        row = db.execute(f"SELECT window_end FROM queue {_IN_ORDER} ORDER BY id LIMIT 1").fetchone()
+        return row[0] if row else None
 
     def delete(self, row_id: int) -> None:
         """Confirmed by the broker."""
@@ -255,8 +284,7 @@ class Outbox:
         queued, aside = db.execute(
             "SELECT coalesce(sum(set_aside = 0), 0), coalesce(sum(set_aside), 0) FROM queue"
         ).fetchone()
-        first = db.execute("SELECT window_end FROM queue WHERE set_aside = 0 ORDER BY id LIMIT 1").fetchone()
-        self.snapshot = OutboxStats(int(queued), first[0] if first else None, int(aside))
+        self.snapshot = OutboxStats(int(queued), self._oldest(db), int(aside))
 
     # -- windows still open at an ordered stop ------------------------------------
 
