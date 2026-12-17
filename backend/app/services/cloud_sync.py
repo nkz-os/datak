@@ -8,8 +8,13 @@ Delivery of windows (publish_interval_s > 0, with timestamps): every closed wind
 to the queue on disk (services/outbox.py) and leaves it when the broker confirms it
 (QoS 1, one message at a time, oldest first). Oldest first because the platform keeps the
 last message to arrive as the current value: while a queue drains, "now" on the platform
-is late, but it never goes back in time. The confirmation covers the broker, not what is
-behind it; the rate limit is there because what is behind loses messages sent in a burst.
+is late, but it never goes back in time. The rate limit is there because what is behind the
+broker loses messages sent in a burst.
+
+A broker that confirms a message nobody is subscribed to has dropped it (the platform's
+agent is down, or comes back later than the broker). With MQTT 5 it says so: the window
+stays in the queue, its topic waits, and the others go on. Not covered: an agent that is
+subscribed and loses the message itself, or another subscriber to the same topic.
 
 Readings published one by one (no window) are sent once and not kept, and neither are
 windows without a timestamp: sent late, they would be dated on arrival.
@@ -34,6 +39,8 @@ from app.core.platform_wire import topic_for
 from app.core.sdm import get_sdm_attribute as _get_sdm_attribute
 from app.db.session import async_session_factory
 from app.models.sensor import Sensor
+from app.services.confirmed_client import UNSUPPORTED_PROTOCOL, ConfirmedClient, NotReceivedError
+from app.services.held_topics import HeldTopics
 from app.services.link_store import LinkState, LinkStore, MqttTarget, effective_mqtt
 from app.services.northbound_window import ClosedWindow, WindowAggregator
 from app.services.outbox import Origin, Outbox, QueuedWindow
@@ -52,6 +59,9 @@ _TICK_S = 1.0  # the send rate is per tick
 # Failures of one message, on a connection that answered just before, until it is set aside.
 _MAX_FAILURES = 3
 _MAX_ASIDE_RUN = 3
+# While messages are kept because nobody receives them, the log repeats it this often.
+_REMIND_HELD_S = 3600.0
+_REFUSED = 0x80  # from here on, the reason of a confirmation is an error; below, nobody subscribed
 # The queue is said to grow when its oldest message got older over this long, connected.
 _GROWTH_WINDOW_S = 300.0
 _GROWTH_SAMPLE_S = 30.0
@@ -62,6 +72,7 @@ _WINDOW_GRACE_S = 3.0
 
 
 _wall = time.time
+_mono = time.monotonic
 
 
 @dataclass(frozen=True)
@@ -91,7 +102,7 @@ class CloudSync:
 
     def __init__(self) -> None:
         self._log = logger.bind(component="cloud_sync")
-        self._client: aiomqtt.Client | None = None
+        self._client: ConfirmedClient | None = None
         self._connected = False
         # Serialises restart(): two overlapping stop/start pairs could leak a client.
         self._lifecycle_lock = asyncio.Lock()
@@ -121,6 +132,10 @@ class CloudSync:
         self._aside_run: list[int] = []
         # The message at the head of the queue that failed last: (row id, failures that count).
         self._suspect: tuple[int, int] | None = None
+        self._held = HeldTopics()
+        self._held_reminded: float | None = None
+        self._sendable_end: float | None = None  # oldest window of the topics that are not held
+        self._round: set[str] = set()  # topics that had their turn
         self._growth: list[tuple[float, float]] = []  # (monotonic, age of the oldest message)
         self._growing = False
 
@@ -193,18 +208,14 @@ class CloudSync:
                 import ssl
                 tls_context = ssl.create_default_context()
 
-            self._client = aiomqtt.Client(
-                hostname=target.host,
-                port=target.port,
-                username=target.username,
-                password=target.password,
-                transport="tcp",
-                timeout=10,
-                keepalive=_KEEPALIVE_S,
-                tls_context=tls_context,
-            )
-
-            await self._client.__aenter__()
+            try:
+                self._client = await self._connect(target, tls_context, aiomqtt.ProtocolVersion.V5)
+            except aiomqtt.exceptions.MqttConnectError as e:
+                if e.rc != UNSUPPORTED_PROTOCOL:
+                    raise
+                self._log.warning("The broker does not speak MQTT 5: it cannot tell when nobody receives the data")
+                self._client = await self._connect(target, tls_context, aiomqtt.ProtocolVersion.V311)
+            self._held.retry_all()
             self._lost = asyncio.Event()
             self._connected = True
             self._watch_task = asyncio.create_task(self._watch_connection(self._client))
@@ -222,6 +233,23 @@ class CloudSync:
             self._connected = False
             self._client = None
             self._trigger_reconnect()
+
+    async def _connect(
+        self, target: MqttTarget, tls_context: Any, protocol: aiomqtt.ProtocolVersion
+    ) -> ConfirmedClient:
+        client = ConfirmedClient(
+            hostname=target.host,
+            port=target.port,
+            username=target.username,
+            password=target.password,
+            protocol=protocol,
+            transport="tcp",
+            timeout=10,
+            keepalive=_KEEPALIVE_S,
+            tls_context=tls_context,
+        )
+        await client.__aenter__()
+        return client
 
     async def restart(self) -> None:
         """Stop then start, one restart at a time (settings, pairing and reconnect use this)."""
@@ -410,14 +438,25 @@ class CloudSync:
             self._log.warning("Twin windows queued: not connected", count=len(rows))
 
     async def _send_queued(self) -> int:
-        """Send from the head of the queue, up to the rate. Returns how many were confirmed."""
+        """Send what the rate allows, the oldest first, in turns. Returns how many were received.
+
+        In turns: a topic with a long backlog does not delay those that are up to date.
+        """
         if self._outbox is None:
             return 0
-        box, sent = self._outbox, 0
+        box, sent, tried = self._outbox, 0, 0
+        account = self._account() if self._link_unreadable else None
         topics: set[str] = set()
-        while sent < settings.digital_twin_outbox_rate and self._connected and self._client is not None:
-            row = await asyncio.to_thread(box.head, self._account() if self._link_unreadable else None)
+        while tried < settings.digital_twin_outbox_rate and self._connected and self._client is not None:
+            now = _mono()
+            row = await asyncio.to_thread(
+                box.head, account, self._origins_of(self._held.waiting(now) | self._round))
+            if row is None and self._round:
+                self._round.clear()  # everyone had a turn
+                continue
             if row is None:
+                if account is None:
+                    self._held.forget_due(now)
                 break
             topic = self._topic_of(row.origin)
             if topic is None:
@@ -431,14 +470,33 @@ class CloudSync:
                 continue
             if topic in topics:
                 break  # at most one message per Device per tick, so they cannot overtake each other
-            if not await self._deliver(box, row, topic):
-                break
+            tried += 1
+            try:
+                if not await self._deliver(box, row, topic):
+                    break
+            except NotReceivedError as e:
+                refused = e.code >= _REFUSED
+                if self._held.hold(topic, refused, _mono(), _wall()):
+                    self._log.warning("Windows kept: the broker does not let this account publish them" if refused
+                                      else "Windows kept: the broker has no subscriber for their topic",
+                                      **self._where(topic, row.origin.device), error=str(e))
+                continue
+            self._round.add(topic)
             topics.add(topic)
             sent += 1
+        if self._held:
+            first = await asyncio.to_thread(box.head, account, self._origins_of(self._held.topics()))
+            self._sendable_end = first.window_end if first else None
         return sent
 
+    def _origins_of(self, topics: set[str]) -> set[Origin]:
+        """By topic, not by origin: gateway.yaml and a platform document can lead to the same one."""
+        if not topics or self._outbox is None:
+            return set()
+        return {o for o in self._outbox.origins if self._topic_of(o) in topics}
+
     async def _deliver(self, box: Outbox, row: QueuedWindow, topic: str) -> bool:
-        """Send one queued window; delete it once the broker confirmed it."""
+        """Send one queued window; delete it once confirmed. Raise NotReceivedError if nobody has it."""
         client = self._client
         if client is None:  # a restart in the meantime
             return False
@@ -452,25 +510,35 @@ class CloudSync:
             return False
         try:
             await self._unless_lost(client.publish(topic, row.body, qos=1, timeout=_CONFIRM_TIMEOUT_S))
+        except NotReceivedError:  # this message works; whether others do, only one received tells
+            if suspect:
+                self._suspect = None
+            raise
         except ValueError as e:  # the MQTT library itself refuses the message
-            await self._put_aside(box, row, str(e))
+            await self._put_aside(box, row, topic, str(e))
             return False
         except Exception as e:
             if client is self._client:  # not a restart of ours in the middle
                 failures = self._suspect[1] + 1 if suspect and self._suspect is not None else 0
                 self._suspect = (row.id, failures)
                 if failures >= _MAX_FAILURES:
-                    await self._put_aside(box, row, str(e))
+                    await self._put_aside(box, row, topic, str(e))
             self._connection_failed(client, e)
             return False
-        self._suspect = None
+        if suspect:  # another one that arrives proves nothing about it
+            self._suspect = None
         self._aside_run.clear()
         await asyncio.to_thread(box.delete, row.id)
         self._log.debug("Twin window", **self._where(topic, row.origin.device), end=row.window_end)
+        if (held := self._held.release(topic)) is not None:
+            self._log.info("Windows received again", **self._where(topic, row.origin.device),
+                           after_s=round(_wall() - held.since))
+            self._growth = []  # what was held counts again: start measuring anew
         return True
 
-    async def _put_aside(self, box: Outbox, row: QueuedWindow, error: str) -> None:
+    async def _put_aside(self, box: Outbox, row: QueuedWindow, topic: str, error: str) -> None:
         self._suspect = None
+        self._round.add(topic)  # its next one may be as bad: first the others
         self._aside_run.append(row.id)
         if len(self._aside_run) >= _MAX_ASIDE_RUN:
             await asyncio.to_thread(box.set_aside, self._aside_run, False)
@@ -554,7 +622,8 @@ class CloudSync:
             return
         if self._growth and now - self._growth[-1][0] < _GROWTH_SAMPLE_S:
             return
-        oldest = self._outbox.snapshot.oldest_end
+        # What nobody receives has its own report; here, only what could be sent.
+        oldest = self._sendable_end if self._held else self._outbox.snapshot.oldest_end
         self._growth.append((now, _wall() - oldest if oldest is not None else 0.0))
         while len(self._growth) > 1 and now - self._growth[1][0] >= _GROWTH_WINDOW_S:
             self._growth.pop(0)
@@ -565,12 +634,31 @@ class CloudSync:
                             rate=settings.digital_twin_outbox_rate)
         self._growing = growing
 
+    def _remind_held(self, now: float) -> None:
+        """Say it again now and then, so a queue that waits is not taken for one that is stuck."""
+        if not self._held or self._outbox is None:
+            self._held_reminded = None
+            return
+        if not self._connected:
+            return
+        if self._held_reminded is None:  # said when it began
+            self._held_reminded = now
+        if now - self._held_reminded < _REMIND_HELD_S:
+            return
+        self._held_reminded = now
+        self._log.warning("Windows still kept: the broker has no subscriber, or no permission, for their topics",
+                          no_subscriber=len(self._held.since(refused=False)),
+                          no_permission=len(self._held.since(refused=True)),
+                          queued=self._outbox.snapshot.queued)
+
     def queue_status(self) -> dict[str, Any]:
         """What waits to reach the platform, for the status page."""
         if self._outbox is None:
             return {"queued": 0, "oldest_at": None, "undeliverable": 0, "dropped": 0,
-                    "growing": False, "disk_error": False}
+                    "growing": False, "disk_error": False, "unheard": 0, "unheard_since": None, "refused": 0}
         stats = self._outbox.snapshot
+        # Without a connection nobody knows whether somebody receives them.
+        unheard = self._held.since(refused=False) if self._connected else []
         return {
             "queued": stats.queued,
             "oldest_at": datetime.fromtimestamp(stats.oldest_end, UTC).isoformat()
@@ -579,6 +667,9 @@ class CloudSync:
             "dropped": self._outbox.dropped,
             "growing": self._growing,
             "disk_error": self._outbox.degraded,
+            "unheard": len(unheard),
+            "unheard_since": datetime.fromtimestamp(min(unheard), UTC).isoformat() if unheard else None,
+            "refused": len(self._held.since(refused=True)) if self._connected else 0,
         }
 
     def _where(self, topic: str, device: str | None = None) -> dict[str, str]:
@@ -591,7 +682,8 @@ class CloudSync:
             await asyncio.sleep(_TICK_S)
             try:
                 await self.flush_closed()
-                self._watch_growth(time.monotonic())
+                self._watch_growth(_mono())
+                self._remind_held(_mono())
             except Exception as e:  # never let the loop die silently
                 self._log.exception("Window flush failed", error=str(e))
 

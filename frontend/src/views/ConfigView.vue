@@ -155,6 +155,9 @@ type LinkStatusWithMqtt = PlatformLinkStatus & {
     dropped: number
     growing: boolean
     disk_error: boolean
+    unheard?: number
+    unheard_since?: string | null
+    refused?: number
   }
 }
 
@@ -190,6 +193,8 @@ const queueProblems = computed(() => {
   const q = (linkStatus.value as LinkStatusWithMqtt | null)?.queue
   if (!q) return []
   const problems: string[] = []
+  if (q.unheard) problems.push(`The platform's broker accepts the data of ${q.unheard} Devices but nobody receives it there, since ${formatTime(q.unheard_since)}. It is kept here and sent later.`)
+  if (q.refused) problems.push(`The platform does not allow the data of ${q.refused} Devices: they may have been removed or moved there. It is kept here until the queue limit.`)
   if (q.growing) problems.push('More data is produced than can be sent: the queue keeps growing. Raise outbox_rate in gateway.yaml.')
   if (q.undeliverable) problems.push(`Messages the platform never accepted, set aside: ${q.undeliverable}.`)
   if (q.dropped) problems.push(`Messages lost because the queue was full or too old: ${q.dropped}.`)

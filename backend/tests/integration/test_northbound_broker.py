@@ -140,11 +140,16 @@ def settings(broker, tmp_path, monkeypatch):
 
 
 class Reader:
-    """Everything the broker delivered, in order: (device, window end)."""
+    """Everything the broker delivered, in order: (device, window end).
 
-    def __init__(self, port: int) -> None:
+    `like_the_agent`: as the platform's IoT Agent subscribes, in a shared group and with no
+    session kept, so what is published while it is away is gone.
+    """
+
+    def __init__(self, port: int, like_the_agent: bool = False) -> None:
         self.got: list[tuple[str, int]] = []
         self._port = port
+        self._agent = like_the_agent
         self._ready = asyncio.Event()
         self._task = asyncio.create_task(self._run())
 
@@ -153,8 +158,8 @@ class Reader:
             with contextlib.suppress(aiomqtt.MqttError):
                 # A session the broker keeps: nothing is missed while the reader reconnects.
                 async with aiomqtt.Client("127.0.0.1", self._port, username="reader", password="test",
-                                          identifier="reader", clean_session=False, timeout=2) as c:
-                    await c.subscribe("#", qos=1)
+                                          identifier="reader", clean_session=self._agent, timeout=2) as c:
+                    await c.subscribe("$share/json//+/+/attrs" if self._agent else "#", qos=0 if self._agent else 1)
                     self._ready.set()
                     async for m in c.messages:
                         end = datetime.fromisoformat(json.loads(m.payload)["TimeInstant"])
@@ -233,7 +238,8 @@ async def test_half_dead_connection_is_noticed_and_nothing_is_lost(broker, setti
     try:
         await _measure(sync, 3)
         dying = asyncio.create_task(asyncio.to_thread(broker.die_silently_and_come_back, 5))
-        await _measure(sync, 6)
+        while not dying.done():  # however long Docker takes: without readings there are no windows
+            await _measure(sync, 1)
         await dying
         await _measure(sync, 8)
         await asyncio.sleep(16)
@@ -264,11 +270,70 @@ async def test_restart_while_the_broker_refuses_loses_no_window(broker, settings
         await reader.stop()
 
 
-async def test_a_message_the_broker_never_accepts_does_not_block_the_rest(broker, settings):
-    reader = await Reader(broker.port).ready()
+async def test_windows_published_while_nobody_receives_them_arrive_afterwards(broker, settings):
+    """The broker is up and the platform's agent is not: the broker confirms, and nobody has the message."""
+    agent = await Reader(broker.port, like_the_agent=True).ready()
     sync = cs.CloudSync()
     await sync.start()
     try:
+        await _measure(sync, 3)
+        await agent.stop()
+        await _measure(sync, 12)
+        status = sync.queue_status()
+        assert status["unheard"] == 2 and status["unheard_since"]
+        back = await Reader(broker.port, like_the_agent=True).ready()
+        await _measure(sync, 6)
+        await asyncio.sleep(22)
+        agent.got += back.got
+        _assert_complete(agent, 8)
+        assert (sync.queue_status()["queued"], sync.queue_status()["unheard"]) == (0, 0)
+        await back.stop()
+    finally:
+        await sync.close()
+        await agent.stop()
+
+
+async def test_a_device_nobody_receives_does_not_stop_the_others(broker, settings):
+    agent = await Reader(broker.port, like_the_agent=True).ready()
+    settings.digital_twin_devices.append(DeviceRoute(
+        externalId="dev-odd", topic="/0123456789abcdef/dev-odd/elsewhere",
+        measurements=[{"key": "temp", "sdmAttribute": "airTemperature"}]))
+    settings.digital_twin_devices.append(DeviceRoute(
+        externalId="dev-denied", topic=TOPIC_A.replace("dev-a", "dev-denied"),
+        measurements=[{"key": "temp", "sdmAttribute": "airTemperature"}]))
+    await asyncio.to_thread(broker.allow, "/0123456789abcdef/dev-odd/elsewhere")
+    sync = cs.CloudSync()
+    await sync.start()
+    try:
+        until = time.monotonic() + 16
+        while time.monotonic() < until:
+            for dev in ("dev-odd", "dev-denied", "dev-a", "dev-b"):
+                await sync.send_reading(sensor_id=1, sensor_name=dev, value=20.0, timestamp=datetime.now(UTC),
+                                        entity_id=dev, attribute="airTemperature")
+            await asyncio.sleep(0.2)
+        await asyncio.sleep(12)
+        _assert_complete(agent, 7)
+        status = sync.queue_status()
+        assert (status["unheard"], status["refused"]) == (1, 1)  # nobody subscribed; no permission
+        assert status["queued"] >= 14 and status["undeliverable"] == 0
+    finally:
+        await sync.close()
+        await agent.stop()
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_a_message_the_broker_never_accepts_does_not_block_the_rest(broker, settings, held):
+    reader = await Reader(broker.port, like_the_agent=held).ready()
+    sync = cs.CloudSync()
+    await sync.start()
+    try:
+        if held:  # and an older one that nobody receives
+            settings.digital_twin_devices.append(DeviceRoute(
+                externalId="dev-odd", topic="/0123456789abcdef/dev-odd/elsewhere",
+                measurements=[{"key": "temp", "sdmAttribute": "airTemperature"}]))
+            await asyncio.to_thread(broker.allow, "/0123456789abcdef/dev-odd/elsewhere")
+            await sync.send_reading(sensor_id=1, sensor_name="x", value=1.0, timestamp=datetime.now(UTC),
+                                    entity_id="dev-odd", attribute="airTemperature")
         await _measure(sync, 3)
         # max_packet_size is 4000: the broker drops the connection on a longer message.
         for i in range(400):
@@ -278,6 +343,7 @@ async def test_a_message_the_broker_never_accepts_does_not_block_the_rest(broker
         await asyncio.sleep(14)
         _assert_complete(reader, 7, duplicates_at_most=1)
         assert sync.queue_status()["undeliverable"] >= 1
+        assert sync.queue_status()["unheard"] == held
     finally:
         await sync.close()
         await reader.stop()

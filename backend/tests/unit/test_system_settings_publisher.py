@@ -45,7 +45,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "settings", settings)
     monkeypatch.setattr(Settings, "save_to_yaml", lambda *a, **k: None)
     FakeMqtt.instances = []
-    monkeypatch.setattr(cs.aiomqtt, "Client", FakeMqtt)
+    monkeypatch.setattr(cs, "ConfirmedClient", FakeMqtt)
 
     class Influx:
         async def update_retention_policy(self, days: int) -> None:
@@ -98,7 +98,7 @@ async def test_save_on_a_paired_logger_that_cannot_connect_retries(world, monkey
         async def __aenter__(self) -> FakeMqtt:
             raise OSError("refused")
 
-    monkeypatch.setattr(cs.aiomqtt, "Client", Refusing)
+    monkeypatch.setattr(cs, "ConfirmedClient", Refusing)
     world.set_link(_link())
     await config_module.update_system_config(_body(False), None)  # type: ignore[arg-type]
     assert not world.is_healthy and world._reconnect_task is not None
@@ -110,7 +110,7 @@ async def test_save_on_an_unpaired_logger_that_cannot_connect_keeps_trying(world
         async def __aenter__(self) -> FakeMqtt:
             raise OSError("refused")
 
-    monkeypatch.setattr(cs.aiomqtt, "Client", Refusing)
+    monkeypatch.setattr(cs, "ConfirmedClient", Refusing)
     world.set_link(None)
     await config_module.update_system_config(_body(True), None)  # type: ignore[arg-type]
     assert not world.is_healthy and not world._reconnect_task.done()
