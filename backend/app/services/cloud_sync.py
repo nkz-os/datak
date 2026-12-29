@@ -154,10 +154,17 @@ class CloudSync:
         if key_gone and self._window is not None and self._external_by_topic:
             # Windows still open on the old document topics must not outlive their link: they
             # would be logged with the apikey or sent to the wrong broker. gateway.yaml windows
-            # are other topics and stay. Only the count is logged.
+            # are other topics and stay. The count and the span of their window ends are logged
+            # (never the topic), so that span can be asked of the importer.
+            ends = [end for topic, end, _ in self._window.dump_open() if topic in self._external_by_topic]
             dropped = self._window.discard_topics(self._external_by_topic)
             if dropped:
-                self._log.info("Open platform windows dropped", count=dropped)
+                self._log.info(
+                    "Open platform windows dropped",
+                    count=dropped,
+                    first_window_end=_iso(min(ends)),
+                    last_window_end=_iso(max(ends)),
+                )
         self._link = link
         self._drop_windows_of_other_destination()
         self._link_loaded = True

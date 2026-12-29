@@ -615,3 +615,18 @@ async def test_a_reading_skipped_after_a_move_is_logged_once_per_link(sync, monk
         await _send(sync, twin="dev-a", attribute="airTemperature")
     assert [x["event"] for x in logs].count(skipped) == 2  # once for B, once again for C
     assert TOPIC_A not in str(logs)
+
+
+async def test_a_move_drops_open_document_windows_with_count_and_interval(sync, monkeypatch, engine):
+    # On a logger paired and with a document (the bench), the old tenant's windows are document ones.
+    monkeypatch.setattr(cs.settings, "digital_twin_username", "tenant-a")
+    sync.set_link(_link())
+    _apply(engine)
+    assert await _document_reading(sync)
+    with structlog.testing.capture_logs() as logs:
+        sync.set_link(_link_b())
+    [line] = [x for x in logs if x["event"] == "Open platform windows dropped"]
+    assert line["count"] == 1
+    assert line["first_window_end"] == line["last_window_end"] == "2026-12-09T10:01:00+00:00"
+    assert _APIKEY not in _json.dumps(logs, default=str)
+    _stop_flusher(sync)
