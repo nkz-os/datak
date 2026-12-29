@@ -551,3 +551,54 @@ async def test_reconnect_loop_ends_when_the_host_is_gone(monkeypatch):
     s.set_link(None)
     s._trigger_reconnect()
     await asyncio.wait_for(s._reconnect_task, timeout=5)
+
+
+# --- moving the logger to another tenant (PND-686) ---------------------------------
+# gateway.yaml routes and its account belong to tenant A. A link to tenant B (other apikey
+# AND other account) must not send A's readings, and drops A's open windows with a count
+# and their interval in the log.
+
+_OTHER_APIKEY = "fedcba9876543210"
+
+
+def _link_b(**over):
+    return _link(datalogger_id="dl-b", apikey=_OTHER_APIKEY, mqtt_username="tenant-b", **over)
+
+
+async def test_paired_with_another_tenant_without_document_sends_nothing_of_gateway_yaml(sync, monkeypatch, engine):
+    monkeypatch.setattr(cs.settings, "digital_twin_username", "tenant-a")
+    sync.set_link(_link_b())
+    assert not engine.has_document
+    assert await _send(sync, twin="dev-a", attribute="airTemperature") is False
+    sync._client.publish.assert_not_called()
+    assert sync._window is None or not sync._window.dump_open()
+
+
+async def test_other_apikey_on_the_same_account_keeps_gateway_yaml_routes(sync, monkeypatch, engine):
+    # Negative control: a key change on the same account is not a move.
+    monkeypatch.setattr(cs.settings, "digital_twin_username", "tenant-a")
+    sync.set_link(_link(apikey=_OTHER_APIKEY))
+    assert await _send(sync, twin="dev-a", attribute="airTemperature") is True
+    assert sync._client.publish.call_args.args[0] == TOPIC_A
+
+
+async def test_pairing_with_another_tenant_drops_open_gateway_yaml_windows_with_count_and_interval(sync, monkeypatch):
+    monkeypatch.setattr(cs.settings, "digital_twin_username", "tenant-a")
+    monkeypatch.setattr(cs.settings, "digital_twin_publish_interval_s", 60)
+    assert await _send(sync, twin="dev-a", attribute="airTemperature") is True
+    assert [t for t, _, _ in sync._window.dump_open()] == [TOPIC_A]
+    with structlog.testing.capture_logs() as logs:
+        sync.set_link(_link_b())
+    assert not sync._window.dump_open()
+    [line] = [x for x in logs if x["event"] == "Open gateway.yaml windows of another destination dropped"]
+    assert line["count"] == 1
+    assert line["first_window_end"] == line["last_window_end"] == "2026-01-01T00:01:00+00:00"
+    assert TOPIC_A not in str(line)  # the topic holds the apikey
+
+
+async def test_pairing_with_the_same_destination_keeps_open_gateway_yaml_windows(sync, monkeypatch):
+    monkeypatch.setattr(cs.settings, "digital_twin_username", "tenant-a")
+    monkeypatch.setattr(cs.settings, "digital_twin_publish_interval_s", 60)
+    assert await _send(sync, twin="dev-a", attribute="airTemperature") is True
+    sync.set_link(_link())
+    assert [t for t, _, _ in sync._window.dump_open()] == [TOPIC_A]
