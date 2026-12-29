@@ -44,6 +44,7 @@ from app.services.platform_routing import (
     RoutingEngine,
     get_engine,
     legacy_publications,
+    same_destination,
     set_engine,
 )
 
@@ -389,6 +390,9 @@ class PlatformLink:
             s["sensorUid"]: {o["outputUid"] for o in s["outputs"]} for s in declaration["sensors"]
         }
         legacy, unmatched = legacy_publications(settings, sensors, install_id)
+        # After a move to another tenant the old tenant's yaml routes are not published (cloud_sync)
+        # and are no baseline for the new tenant's first document (PND-686).
+        legacy = same_destination(legacy, settings.digital_twin_username, link)
         self._sensors_view = self._summarise(sensors, legacy)
 
         self._tick_error = None

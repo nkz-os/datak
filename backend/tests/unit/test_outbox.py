@@ -90,11 +90,11 @@ def test_discard_other_origins_keeps_only_what_still_has_somewhere_to_go(box):
     _put(box, 1, YAML)
     _put(box, 1, Origin("acc-1", "dl-OTHER", "dev-a", None))
     _put(box, 1, Origin("acc-OTHER", None, None, "/t"))
-    assert box.discard_other_origins("acc-1", "dl-1") == 2
+    assert box.discard_other_origins("acc-1", "dl-1").count == 2
     assert [r.origin for r in _drain(box)] == [PLATFORM, YAML]
     _put(box, 1, PLATFORM)
     _put(box, 1, YAML)
-    assert box.discard_other_origins("acc-1", None) == 1  # unpaired
+    assert box.discard_other_origins("acc-1", None).count == 1  # unpaired
     assert [r.origin for r in _drain(box)] == [YAML]
 
 

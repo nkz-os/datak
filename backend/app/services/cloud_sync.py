@@ -35,7 +35,7 @@ import aiomqtt
 import structlog
 
 from app.config import get_settings
-from app.core.platform_wire import topic_for
+from app.core.platform_wire import is_other_destination, topic_for
 from app.core.sdm import get_sdm_attribute as _get_sdm_attribute
 from app.db.session import async_session_factory
 from app.models.sensor import Sensor
@@ -73,6 +73,10 @@ _WINDOW_GRACE_S = 3.0
 
 _wall = time.time
 _mono = time.monotonic
+
+
+def _iso(epoch: float | None) -> str | None:
+    return None if epoch is None else datetime.fromtimestamp(epoch, UTC).isoformat()
 
 
 @dataclass(frozen=True)
@@ -155,6 +159,7 @@ class CloudSync:
             if dropped:
                 self._log.info("Open platform windows dropped", count=dropped)
         self._link = link
+        self._drop_windows_of_other_destination()
         self._link_loaded = True
         self._link_unreadable = False
         if link is None:
@@ -162,6 +167,38 @@ class CloudSync:
         if link is None or (old is not None and link.apikey != old.apikey):
             # Back to gateway.yaml (or a new key): its log lines name topics again, as before the link.
             self._external_by_topic.clear()
+
+    def _is_other_destination(self, yaml_topic: str) -> bool:
+        """A gateway.yaml route of another tenant than the current link (a move)."""
+        link = self._link
+        return link is not None and is_other_destination(
+            yaml_topic, settings.digital_twin_username, link.apikey, link.mqtt_username
+        )
+
+    def _drop_windows_of_other_destination(self) -> None:
+        """After a move, the old tenant's open gateway.yaml windows go nowhere: drop them.
+
+        The log says how many and the span of their window ends (never the topic, it holds
+        the apikey), so that span can be asked of the importer. The readings themselves stay
+        in the local database.
+        """
+        if self._window is None or self._link is None:
+            return
+        doomed = [
+            (topic, end)
+            for topic, end, _ in self._window.dump_open()
+            if topic not in self._external_by_topic and self._is_other_destination(topic)
+        ]
+        if not doomed:
+            return
+        dropped = self._window.discard_topics({topic for topic, _ in doomed})
+        ends = [end for _, end in doomed]
+        self._log.warning(
+            "Open gateway.yaml windows of another destination dropped",
+            count=dropped,
+            first_window_end=datetime.fromtimestamp(min(ends), UTC).isoformat(),
+            last_window_end=datetime.fromtimestamp(max(ends), UTC).isoformat(),
+        )
 
     @property
     def has_link(self) -> bool:
@@ -318,6 +355,16 @@ class CloudSync:
             route: Route | None = doc_route
         else:
             route = self._resolve_route(sensor_name, entity_id, final_attr)
+            if route is not None and self._is_other_destination(route.topic):
+                # Moved to another tenant (PND-686): the old tenant's gateway.yaml route is not
+                # sent with the new link, to no tenant. The reading stays in the local database.
+                self._skip_once(
+                    ("other_destination", sensor_name, final_attr),
+                    "Reading skipped: gateway.yaml route of another destination",
+                    sensor_name=sensor_name,
+                    attribute=final_attr,
+                )
+                return False
         if route is None:
             return False
 
@@ -466,7 +513,12 @@ class CloudSync:
                 dropped = await asyncio.to_thread(
                     box.discard_other_origins, self._account(), link.datalogger_id if link else None
                 )
-                self._log.warning("Queued windows of another link dropped", count=dropped)
+                self._log.warning(
+                    "Queued windows of another link dropped",
+                    count=dropped.count,
+                    first_window_end=_iso(dropped.first_window_end),
+                    last_window_end=_iso(dropped.last_window_end),
+                )
                 continue
             if topic in topics:
                 break  # at most one message per Device per tick, so they cannot overtake each other

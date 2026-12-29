@@ -28,11 +28,12 @@ from app.core.platform_wire import (
     Rejection,
     cutover_check,
     evaluate_routing,
+    is_other_destination,
     publications_of,
 )
 from app.core.sdm import get_sdm_attribute
 from app.models.sensor import Sensor
-from app.services.link_store import AppliedRouting, LinkStore
+from app.services.link_store import AppliedRouting, LinkState, LinkStore
 
 logger = structlog.get_logger()
 
@@ -104,6 +105,22 @@ def legacy_publications(
             )
     return publications, unmatched
 
+
+
+def same_destination(
+    legacy: dict[str, Publication], yaml_account: str | None, link: LinkState
+) -> dict[str, Publication]:
+    """The gateway.yaml routes that still belong to the link's destination.
+
+    After a move to another tenant (``is_other_destination``) the yaml routes of the old
+    tenant are neither a cut-over baseline nor "published now": the new tenant's first
+    document is considered as on a logger without gateway.yaml. Everything else is kept.
+    """
+    return {
+        uid: p
+        for uid, p in legacy.items()
+        if not is_other_destination(p.topic, yaml_account, link.apikey, link.mqtt_username)
+    }
 
 class RoutingEngine:
     def __init__(self, store: LinkStore, apikey: str) -> None:
