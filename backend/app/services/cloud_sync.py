@@ -196,8 +196,8 @@ class CloudSync:
         self._log.warning(
             "Open gateway.yaml windows of another destination dropped",
             count=dropped,
-            first_window_end=datetime.fromtimestamp(min(ends), UTC).isoformat(),
-            last_window_end=datetime.fromtimestamp(max(ends), UTC).isoformat(),
+            first_window_end=_iso(min(ends)),
+            last_window_end=_iso(max(ends)),
         )
 
     @property
@@ -358,8 +358,9 @@ class CloudSync:
             if route is not None and self._is_other_destination(route.topic):
                 # Moved to another tenant (PND-686): the old tenant's gateway.yaml route is not
                 # sent with the new link, to no tenant. The reading stays in the local database.
+                assert self._link is not None
                 self._skip_once(
-                    ("other_destination", sensor_name, final_attr),
+                    ("other_destination", self._link.datalogger_id, sensor_name, final_attr),
                     "Reading skipped: gateway.yaml route of another destination",
                     sensor_name=sensor_name,
                     attribute=final_attr,
@@ -639,19 +640,28 @@ class CloudSync:
             return
         self._open_restored = True
         box = await asyncio.to_thread(self._outbox_open)
+        dropped: list[float] = []
         for origin, end, body in await asyncio.to_thread(box.take_open):
             topic = self._topic_of(origin)
             if topic is None and self._link_unreadable:
                 self._kept_open.append((origin, end, body))
                 continue
             if topic is None:
-                self._log.warning("Open window of another link dropped")
+                dropped.append(end)
                 continue
             if origin.device is not None:
                 self._external_by_topic[topic] = origin.device
             self._ensure_window()
             assert self._window is not None
             self._window.restore_open(topic, end, json.loads(body))
+        if dropped:
+            # How many and their span (never the topic), so that span can be asked of the importer.
+            self._log.warning(
+                "Open windows of another link dropped",
+                count=len(dropped),
+                first_window_end=_iso(min(dropped)),
+                last_window_end=_iso(max(dropped)),
+            )
         if self._kept_open:
             await asyncio.to_thread(box.save_open, self._kept_open)
         queued = box.snapshot.queued

@@ -602,3 +602,16 @@ async def test_pairing_with_the_same_destination_keeps_open_gateway_yaml_windows
     assert await _send(sync, twin="dev-a", attribute="airTemperature") is True
     sync.set_link(_link())
     assert [t for t, _, _ in sync._window.dump_open()] == [TOPIC_A]
+
+
+async def test_a_reading_skipped_after_a_move_is_logged_once_per_link(sync, monkeypatch, engine):
+    monkeypatch.setattr(cs.settings, "digital_twin_username", "tenant-a")
+    skipped = "Reading skipped: gateway.yaml route of another destination"
+    with structlog.testing.capture_logs() as logs:
+        sync.set_link(_link_b())
+        await _send(sync, twin="dev-a", attribute="airTemperature")
+        await _send(sync, twin="dev-a", attribute="airTemperature")
+        sync.set_link(_link(datalogger_id="dl-c", apikey="0011223344556677", mqtt_username="tenant-c"))
+        await _send(sync, twin="dev-a", attribute="airTemperature")
+    assert [x["event"] for x in logs].count(skipped) == 2  # once for B, once again for C
+    assert TOPIC_A not in str(logs)

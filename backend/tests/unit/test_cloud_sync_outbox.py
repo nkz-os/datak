@@ -1101,3 +1101,43 @@ def test_the_mqtt_library_never_logs_topics():
     finally:
         root.handlers[:] = handlers
         root.setLevel(level)
+
+
+# --- what a move to another tenant drops is named in the log (PND-686) --------------
+
+
+def _end(minute):
+    """The end of the window of a reading of that minute, as the drop logs name it."""
+    return (NOW + timedelta(minutes=minute + 1)).isoformat()
+
+
+async def test_dropping_the_queue_of_another_link_logs_how_many_and_their_interval(sync, document):
+    sync.set_link(_link())
+    sync._connected = False
+    await _read_doc(sync, 0)
+    await _read_doc(sync, 1)
+    await sync.flush_closed(_after(1))
+    sync.set_link(_link(datalogger_id="dl-2"))
+    sync._connected = True
+    with capture_logs() as logs:
+        await sync.flush_closed(_after(1))
+    [line] = [e for e in logs if e["event"] == "Queued windows of another link dropped"]
+    assert line["count"] == 2
+    assert (line["first_window_end"], line["last_window_end"]) == (_end(0), _end(1))
+    assert APIKEY not in str(line)
+
+
+async def test_open_windows_of_another_link_at_start_are_dropped_in_one_line_with_their_interval(settings):
+    first = _sync(connected=False)
+    await _read(first, 0, dev="dev-a")
+    await _read(first, 1, dev="dev-b")
+    await first.close()  # ordered stop: open windows kept for the next start
+    second = _sync()
+    second.set_link(_link(mqtt_host="other.example"))  # another account
+    with capture_logs() as logs:
+        await second._resume_stored()
+    await second.close()
+    [line] = [e for e in logs if e["event"] == "Open windows of another link dropped"]
+    assert line["count"] == 2
+    assert (line["first_window_end"], line["last_window_end"]) == (_end(0), _end(1))
+    assert APIKEY not in str(line)

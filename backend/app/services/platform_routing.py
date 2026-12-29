@@ -106,7 +106,6 @@ def legacy_publications(
     return publications, unmatched
 
 
-
 def same_destination(
     legacy: dict[str, Publication], yaml_account: str | None, link: LinkState
 ) -> dict[str, Publication]:
@@ -121,6 +120,7 @@ def same_destination(
         for uid, p in legacy.items()
         if not is_other_destination(p.topic, yaml_account, link.apikey, link.mqtt_username)
     }
+
 
 class RoutingEngine:
     def __init__(self, store: LinkStore, apikey: str) -> None:
