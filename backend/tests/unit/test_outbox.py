@@ -90,11 +90,11 @@ def test_discard_other_origins_keeps_only_what_still_has_somewhere_to_go(box):
     _put(box, 1, YAML)
     _put(box, 1, Origin("acc-1", "dl-OTHER", "dev-a", None))
     _put(box, 1, Origin("acc-OTHER", None, None, "/t"))
-    assert box.discard_other_origins("acc-1", "dl-1") == 2
+    assert box.discard_other_origins("acc-1", "dl-1").count == 2
     assert [r.origin for r in _drain(box)] == [PLATFORM, YAML]
     _put(box, 1, PLATFORM)
     _put(box, 1, YAML)
-    assert box.discard_other_origins("acc-1", None) == 1  # unpaired
+    assert box.discard_other_origins("acc-1", None).count == 1  # unpaired
     assert [r.origin for r in _drain(box)] == [YAML]
 
 
@@ -223,3 +223,14 @@ def test_a_queue_of_the_previous_version_is_used_as_it_is(tmp_path):
     with sqlite3.connect(path) as db:
         db.execute("DROP INDEX queue_route")
     assert len(_drain(Outbox(path))) == 2
+
+
+def test_discarding_other_origins_tells_how_many_and_their_interval(box):
+    # PND-686: the log of a move names the dropped span, so the importer can be asked for it.
+    _put(box, 2, Origin("acc-OTHER", None, None, "/t"))
+    _put(box, 1, PLATFORM)
+    dropped = box.discard_other_origins("acc-1", "dl-1")
+    assert dropped.count == 2
+    assert dropped.first_window_end is not None and dropped.last_window_end is not None
+    assert dropped.first_window_end <= dropped.last_window_end
+    assert box.discard_other_origins("acc-1", "dl-1").count == 0

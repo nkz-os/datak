@@ -72,6 +72,13 @@ class QueuedWindow:
 
 
 @dataclass(frozen=True)
+class Discarded:
+    count: int
+    first_window_end: float | None  # epoch seconds; None when nothing was dropped
+    last_window_end: float | None
+
+
+@dataclass(frozen=True)
 class OutboxStats:
     queued: int
     oldest_end: float | None
@@ -266,16 +273,21 @@ class Outbox:
 
         self._run(work)
 
-    def discard_other_origins(self, account: str, datalogger: str | None) -> int:
-        """Drop the windows of another broker account or another datalogger."""
+    def discard_other_origins(self, account: str, datalogger: str | None) -> Discarded:
+        """Drop the windows of another broker account or another datalogger.
 
-        def work(db: sqlite3.Connection) -> int:
-            count = db.execute(
-                "DELETE FROM queue WHERE account != ? OR (device IS NOT NULL AND datalogger IS NOT ?)",
-                (account, datalogger),
-            ).rowcount
+        Says how many and the span of their window ends, so a move's log names what was
+        dropped (the readings themselves stay in the local database).
+        """
+        where = "account != ? OR (device IS NOT NULL AND datalogger IS NOT ?)"
+
+        def work(db: sqlite3.Connection) -> Discarded:
+            first, last = db.execute(
+                f"SELECT MIN(window_end), MAX(window_end) FROM queue WHERE {where}", (account, datalogger)
+            ).fetchone()
+            count = db.execute(f"DELETE FROM queue WHERE {where}", (account, datalogger)).rowcount
             self._look(db)
-            return count
+            return Discarded(count, first, last)
 
         return self._run(work)
 

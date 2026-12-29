@@ -64,6 +64,27 @@ def topic_for(apikey: str, external_id: str) -> str:
     return f"/{apikey}/{external_id}/attrs"
 
 
+_PLATFORM_TOPIC = re.compile(r"^/([^/]+)/([^/]+)/attrs$")
+
+
+def is_other_destination(
+    yaml_topic: str | None, yaml_account: str | None, apikey: str, account: str
+) -> bool:
+    """True when a gateway.yaml route belongs to another tenant than the link: a move.
+
+    Both must differ: the apikey in the topic AND the broker account of gateway.yaml. A new
+    apikey on the same account (a key change in the same tenant) is not a move, and nor is
+    anything the rule cannot read (no account, a topic without the platform shape): those
+    keep being held to gateway.yaml as before.
+    """
+    if not yaml_topic or not yaml_account:
+        return False
+    match = _PLATFORM_TOPIC.match(yaml_topic)
+    if match is None:
+        return False
+    return match.group(1) != apikey and yaml_account != account
+
+
 @dataclass(frozen=True)
 class Rejection:
     reason: str

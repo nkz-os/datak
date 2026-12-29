@@ -1201,3 +1201,108 @@ async def test_nothing_secret_in_logs_of_a_whole_session(env):
     text = json.dumps(logs, default=str)
     for secret in (CREDENTIAL, PASSWORD, APIKEY, CODE):
         assert secret not in text
+
+
+# --- moving the logger to another tenant (PND-686) ---------------------------------
+# gateway.yaml routes for tenant A (apikey APIKEY, account "tenant-a"). Pairing with
+# tenant B gives another datalogger, another apikey and another account; its first
+# document must not be held against A's topics.
+
+ACCOUNT_A, ACCOUNT_B = "tenant-a", "tenant-b"
+
+
+def _reply_b(**over: Any) -> dict[str, Any]:
+    mqtt = {"host": "mqtt.platform.example", "port": 8883, "username": ACCOUNT_B, "password": PASSWORD}
+    return _reply(dataloggerId="dl-b", apikey=OTHER_APIKEY, mqtt=mqtt, **over)
+
+
+def _last_report(env) -> dict[str, Any]:
+    return env.world.names("applied")[-1]
+
+
+async def _paired_and_applied_on_a(env) -> None:
+    env.settings.digital_twin_username = ACCOUNT_A
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    await env.link.tick()
+    assert _last_report(env)["result"] == "applied"
+
+
+async def test_move_to_another_tenant_applies_its_first_document(env):
+    await _paired_and_applied_on_a(env)
+    await env.link.unpair()
+    env.world.pair_reply = _reply_b()
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    await env.link.tick()
+    report = _last_report(env)
+    assert report["result"] == "applied", report
+    engine = pr.get_engine()
+    assert engine is not None and engine.route_for(TEMP).topic == f"/{OTHER_APIKEY}/dev-a/attrs"
+
+
+async def test_move_to_another_tenant_without_unpairing_first_applies_its_first_document(env):
+    await _paired_and_applied_on_a(env)
+    env.world.pair_reply = _reply_b()
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    await env.link.tick()
+    assert _last_report(env)["result"] == "applied", _last_report(env)
+
+
+async def test_move_placing_only_part_of_the_sensors_applies(env):
+    await _paired_and_applied_on_a(env)
+    await env.link.unpair()
+    env.world.pair_reply = _reply_b()
+    await _pair(env)
+    doc = _routing_doc(removed=[])
+    doc["devices"] = [d for d in doc["devices"] if d["externalId"] == "dev-a"]
+    env.world.routing = [_doc_answer(doc)]
+    await env.link.tick()
+    report = _last_report(env)
+    assert report["result"] == "applied", report
+    engine = pr.get_engine()
+    assert engine is not None and engine.route_for(METER) is None
+
+
+async def test_other_apikey_on_the_same_account_is_still_held_to_gateway_yaml(env):
+    # Negative control: a key change that keeps the account is not a move.
+    await _paired_and_applied_on_a(env)
+    await env.link.unpair()
+    mqtt = {"host": "mqtt.platform.example", "port": 8883, "username": ACCOUNT_A, "password": PASSWORD}
+    env.world.pair_reply = _reply(dataloggerId="dl-b", apikey=OTHER_APIKEY, mqtt=mqtt)
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    await env.link.tick()
+    report = _last_report(env)
+    assert report["result"] == "rejected" and report["reason"] == "cutover_mismatch", report
+
+
+async def test_a_gateway_yaml_topic_without_the_platform_shape_is_still_compared(env):
+    # Negative control: a topic the rule cannot read keeps today's comparison.
+    env.settings.digital_twin_devices[0].topic = "custom/dev-a"
+    env.settings.digital_twin_username = ACCOUNT_A
+    env.world.pair_reply = _reply_b()
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    await env.link.tick()
+    report = _last_report(env)
+    assert report["result"] == "rejected" and report["reason"] == "cutover_mismatch", report
+
+
+async def test_moving_back_to_the_first_tenant_applies_its_original_document(env):
+    await _paired_and_applied_on_a(env)
+    await env.link.unpair()
+    env.world.pair_reply = _reply_b()
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    await env.link.tick()
+    await env.link.unpair()
+    env.world.pair_reply = _reply()
+    await _pair(env)
+    env.world.routing = [_doc_answer(_routing_doc())]
+    await env.link.tick()
+    report = _last_report(env)
+    assert report["result"] == "applied", report
+    engine = pr.get_engine()
+    assert engine is not None and engine.route_for(TEMP).topic == f"/{APIKEY}/dev-a/attrs"
