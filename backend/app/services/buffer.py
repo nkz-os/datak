@@ -3,16 +3,26 @@
 import asyncio
 import contextlib
 from datetime import datetime
+from enum import StrEnum
 from typing import Any
 
 import structlog
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import DataError, IntegrityError
 
 from app.db.influx import influx_client
 from app.db.session import async_session_factory
 from app.models.sensor import SensorReading
 
 logger = structlog.get_logger()
+
+
+class StoreResult(StrEnum):
+    """Outcome of storing a batch of readings."""
+
+    STORED = "stored"
+    RETRY = "retry"  # the store is unavailable now (locked, busy, disk): try the same batch later
+    REJECTED = "rejected"  # the database refuses this content for good: retrying cannot help
 
 
 class BufferQueue:
@@ -114,6 +124,32 @@ class BufferQueue:
         except Exception as e:
             self._log.error("Failed to buffer reading", error=str(e))
             return False
+
+    async def add_many(self, readings: list[dict[str, Any]]) -> StoreResult:
+        """Store several readings at once: one InfluxDB batch, else one SQLite transaction.
+
+        Each reading has the keyword arguments of ``add``. All of the batch is stored or none
+        of it is kept in SQLite (the transaction is rolled back), so the caller can retry it
+        (RETRY) or split it to find the reading the database refuses (REJECTED).
+        """
+        if not readings:
+            return StoreResult.STORED
+        if self._cloud_available and influx_client.is_connected:
+            if await influx_client.write_batch(readings) == len(readings):
+                return StoreResult.STORED
+            self._cloud_available = False
+            self._log.warning("Cloud write failed, switching to buffer mode")
+        try:
+            async with async_session_factory() as session:
+                session.add_all([SensorReading(**r, synced=False) for r in readings])
+                await session.commit()
+                return StoreResult.STORED
+        except (IntegrityError, DataError, TypeError, ValueError) as e:
+            self._log.error("Readings refused by the local database", error=str(e), count=len(readings))
+            return StoreResult.REJECTED
+        except Exception as e:
+            self._log.error("Failed to buffer readings", error=str(e), count=len(readings))
+            return StoreResult.RETRY
 
     async def flush(self) -> int:
         """
