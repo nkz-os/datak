@@ -339,3 +339,61 @@ async def test_readings_arriving_within_the_linger_share_one_commit(monkeypatch:
         assert batches == [8]
     finally:
         await p.stop()
+
+
+# -- the drain limit comes from the configuration ------------------------------------
+
+
+def test_the_drain_limit_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import Settings
+
+    monkeypatch.setenv("DATAK_LOCAL_STORE_STOP_DRAIN_S", "20")
+    assert Settings().local_store_stop_drain_s == 20.0
+
+
+@pytest.mark.parametrize("bad", ["2O", "-1", "0", "100000", ""])
+def test_a_wrong_drain_limit_falls_back_to_the_default_and_is_reported(
+    monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    from app import config
+
+    monkeypatch.setattr(config, "CONFIG_FALLBACKS", [])
+    monkeypatch.setenv("DATAK_LOCAL_STORE_STOP_DRAIN_S", bad)
+    assert config.Settings().local_store_stop_drain_s == config.LOCAL_STORE_STOP_DRAIN_S_DEFAULT == 6.0
+    assert [f["setting"] for f in config.CONFIG_FALLBACKS] == ["local_store_stop_drain_s"]
+
+
+async def test_stop_waits_as_long_as_the_configured_limit(monkeypatch: pytest.MonkeyPatch, send: AsyncMock) -> None:
+    from types import SimpleNamespace
+
+    async def slow_add(_batch: list[dict[str, Any]]) -> Any:
+        await asyncio.sleep(0.3)
+        return tp.StoreResult.STORED
+
+    monkeypatch.setattr(tp.buffer_queue, "add_many", slow_add)
+    monkeypatch.setattr(tp, "get_settings", lambda: SimpleNamespace(local_store_stop_drain_s=0.1))
+    p = await _started()
+    await p._handle_value(7, 1.0, 1.0, TS)
+    await asyncio.sleep(0)
+    t = asyncio.get_running_loop().time()
+    await p.stop()
+    took = asyncio.get_running_loop().time() - t
+    assert took < 0.25  # gave up at the configured 0.1 s, not the default 6 s
+    assert send.await_count == 1
+
+
+async def test_start_reports_a_configuration_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import config
+
+    reported: list[str] = []
+    monkeypatch.setattr(
+        config, "CONFIG_FALLBACKS", [{"setting": "local_store_stop_drain_s", "given": "2O", "used": 6.0}]
+    )
+    p = tp.TelemetryPipeline()
+    monkeypatch.setattr(p._log, "warning", lambda msg, **kw: reported.append(f"{msg} {kw['setting']}"))
+    monkeypatch.setattr(tp.orchestrator, "on_processed_value", lambda _cb: None)
+    await p.start()
+    try:
+        assert reported == ["Configuration value not valid, default used local_store_stop_drain_s"]
+    finally:
+        await p.stop()

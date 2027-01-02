@@ -8,6 +8,13 @@ import yaml  # type: ignore
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Local store: how long a shutdown waits for queued readings to be stored. Keep it below the
+# time the container runtime waits before killing the process (10 s for `docker stop`).
+LOCAL_STORE_STOP_DRAIN_S_DEFAULT = 6.0
+LOCAL_STORE_STOP_DRAIN_S_MAX = 600.0
+# Settings whose given value was not valid and was replaced by the default; reported at start.
+CONFIG_FALLBACKS: list[dict[str, Any]] = []
+
 
 class DeviceMeasurement(BaseModel):
     """One measurement a platform Device accepts (from the datalogger config JSON)."""
@@ -127,6 +134,25 @@ class Settings(BaseSettings):
     modbus_gateway_settle_ms: int = 0  # pause after a failed transaction (slow gateways)
     # "host:port" of Modbus-TCP endpoints DaTaK must never write to (see modbus_bus.py)
     modbus_read_only_endpoints: list[str] = Field(default_factory=list)
+
+    # Seconds a shutdown waits for readings still queued for the local store. Raise it together
+    # with the container's stop grace period. A value that is not a number in (0, 600] is
+    # replaced by the default and reported: a typo must not stop the logger from starting.
+    local_store_stop_drain_s: float = LOCAL_STORE_STOP_DRAIN_S_DEFAULT
+
+    @field_validator("local_store_stop_drain_s", mode="before")
+    @classmethod
+    def _drain_or_default(cls, v: Any) -> float:
+        try:
+            value = float(v)
+        except (TypeError, ValueError):
+            value = float("nan")
+        if not 0 < value <= LOCAL_STORE_STOP_DRAIN_S_MAX:  # also False for NaN
+            CONFIG_FALLBACKS.append(
+                {"setting": "local_store_stop_drain_s", "given": str(v)[:40], "used": LOCAL_STORE_STOP_DRAIN_S_DEFAULT}
+            )
+            return LOCAL_STORE_STOP_DRAIN_S_DEFAULT
+        return value
 
     @field_validator("data_dir", "reports_output_dir", mode="before")
     @classmethod

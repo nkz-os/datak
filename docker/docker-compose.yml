@@ -84,6 +84,10 @@ services:
       - DATAK_INFLUXDB_URL=http://influxdb:8086
       - DATAK_MQTT_BROKER=mosquitto
       - DATAK_DATABASE_URL=sqlite+aiosqlite:////app/data/gateway.db
+      # Time a shutdown waits for readings still queued for the local store; below stop_grace_period.
+      - DATAK_LOCAL_STORE_STOP_DRAIN_S=20
+    # Time `docker compose stop` waits before killing the process (default 10 s).
+    stop_grace_period: 30s
     volumes:
       - backend_data:/app/data
       - ../configs/gateway.yaml:/app/configs/gateway.yaml

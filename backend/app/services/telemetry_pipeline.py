@@ -10,6 +10,8 @@ from typing import Any
 
 import structlog
 
+from app import config
+from app.config import get_settings
 from app.services.buffer import StoreResult, buffer_queue
 from app.services.cloud_sync import cloud_sync
 from app.services.orchestrator import orchestrator
@@ -29,9 +31,8 @@ STORE_BATCH_MAX = 500
 # commit per second instead of one per reading, so the write-ahead log grows ~8x less while
 # a long reader holds it.
 STORE_LINGER_S = 1.0
-# On shutdown, how long queued readings may take to be stored. Below the 10 s a container stop
-# waits before killing the process, leaving room for the rest of the shutdown.
-STOP_DRAIN_S = 6.0
+# On shutdown, how long queued readings may take to be stored: the setting
+# ``local_store_stop_drain_s`` (default 6 s, below the 10 s a container stop waits).
 
 
 class TelemetryPipeline:
@@ -69,15 +70,21 @@ class TelemetryPipeline:
         if self._running:
             return
         self._running = True
+        for fallback in config.CONFIG_FALLBACKS:
+            self._log.warning("Configuration value not valid, default used", **fallback)
         self._start_writer()
         orchestrator.on_processed_value(self._handle_value)
-        self._log.info("Telemetry pipeline started")
+        self._log.info(
+            "Telemetry pipeline started", stop_drain_s=get_settings().local_store_stop_drain_s
+        )
 
     async def stop(self) -> None:
         self._running = False
         if self._writer is not None:
             try:
-                await asyncio.wait_for(self._local.join(), timeout=STOP_DRAIN_S)
+                await asyncio.wait_for(
+                    self._local.join(), timeout=get_settings().local_store_stop_drain_s
+                )
             except TimeoutError:
                 self._log.error("Readings not stored locally at shutdown", pending=self._pending())
             self._writer.cancel()
