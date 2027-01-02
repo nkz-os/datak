@@ -13,6 +13,7 @@ from app.config import get_settings
 from app.db.influx import influx_client
 from app.services.buffer import buffer_queue
 from app.services.orchestrator import orchestrator
+from app.services.telemetry_pipeline import telemetry_pipeline
 
 router = APIRouter(prefix="/system", tags=["System"])
 settings = get_settings()
@@ -50,6 +51,16 @@ BUFFER_QUEUE_SIZE = Gauge(
     "Number of readings in the Store & Forward buffer",
 )
 
+LOCAL_STORE_PENDING = Gauge(
+    "datak_local_store_pending",
+    "Readings waiting to be stored in the local database",
+)
+
+LOCAL_STORE_DROPPED = Gauge(
+    "datak_local_store_dropped",
+    "Readings not stored locally because the local store queue was full (since start)",
+)
+
 WEBSOCKET_CONNECTIONS = Gauge(
     "datak_websocket_connections",
     "Number of active WebSocket connections",
@@ -76,6 +87,11 @@ def update_metrics() -> None:
 
     # WebSocket connections
     WEBSOCKET_CONNECTIONS.set(ws_manager.connection_count)
+
+    # Local persistence
+    local = telemetry_pipeline.stats()
+    LOCAL_STORE_PENDING.set(local["local_pending"])
+    LOCAL_STORE_DROPPED.set(local["local_dropped"])
 
 
 @router.get("/metrics")
@@ -119,6 +135,7 @@ async def get_system_status(_user: CurrentUser) -> dict[str, Any]:
             "offline": len(all_status) - online_count,
         },
         "buffer": buffer_stats,
+        "local_store": telemetry_pipeline.stats(),
         "services": {
             "influxdb": influx_client.is_connected,
             "websocket_clients": ws_manager.connection_count,
