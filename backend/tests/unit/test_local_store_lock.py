@@ -397,3 +397,10 @@ async def test_start_reports_a_configuration_fallback(monkeypatch: pytest.Monkey
         assert reported == ["Configuration value not valid, default used local_store_stop_drain_s"]
     finally:
         await p.stop()
+
+
+def test_without_configuration_the_drain_limit_is_six_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import Settings
+
+    monkeypatch.delenv("DATAK_LOCAL_STORE_STOP_DRAIN_S", raising=False)
+    assert Settings().local_store_stop_drain_s == 6.0
